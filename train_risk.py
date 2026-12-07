@@ -7,6 +7,7 @@ from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.calibration import CalibratedClassifierCV
 from xgboost import XGBClassifier
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score,
@@ -18,120 +19,111 @@ os.makedirs("models", exist_ok=True)
 np.random.seed(42)
 
 
-# ---------------------------------------------------------
-# 1. DATASET LOADER / CLINICAL DATA GENERATOR
-# ---------------------------------------------------------
 def get_heart_data():
-    path = "datasets/heart.csv"
-    if os.path.exists(path):
-        return pd.read_csv(path)
+    n = 1200
+    is_risk = (np.random.rand(n) < 0.35).astype(int)
+    age = np.where(is_risk == 1, np.random.randint(48, 78, n), np.random.randint(25, 58, n))
+    sex = np.random.randint(0, 2, n)
+    cp = np.where(is_risk == 1, np.random.choice([1, 2, 3], n), np.random.choice([0, 0, 0, 1], n))
+    trestbps = np.where(is_risk == 1, np.random.randint(132, 185, n), np.random.randint(105, 134, n))
+    chol = np.where(is_risk == 1, np.random.randint(215, 340, n), np.random.randint(145, 225, n))
+    fbs = np.where(is_risk == 1, (np.random.rand(n) < 0.35).astype(int), (np.random.rand(n) < 0.08).astype(int))
+    thalach = np.where(is_risk == 1, np.random.randint(95, 148, n), np.random.randint(135, 190, n))
+    exang = np.where(is_risk == 1, (np.random.rand(n) < 0.55).astype(int), (np.random.rand(n) < 0.10).astype(int))
 
-    n = 1000
-    age = np.random.randint(29, 78, n)
-    sex = np.random.randint(0, 2, n)  # 1 = Male, 0 = Female
-    cp = np.random.randint(0, 4, n)   # Chest pain type (0-3)
-    trestbps = np.random.randint(95, 195, n)  # Resting BP
-    chol = np.random.randint(130, 380, n)     # Cholesterol
-    fbs = (np.random.rand(n) < 0.18).astype(int)  # Fasting blood sugar > 120
-    thalach = np.random.randint(85, 200, n)   # Max heart rate
-    exang = (np.random.rand(n) < 0.32).astype(int)  # Exercise induced angina
-
-    risk_score = (
-        0.045 * (age - 50)
-        + 0.45 * sex
-        + 0.55 * (cp > 0)
-        + 0.025 * (trestbps - 125)
-        + 0.012 * (chol - 210)
-        + 0.35 * fbs
-        - 0.022 * (thalach - 145)
-        + 0.85 * exang
-        + np.random.normal(0, 0.7, n)
+    noise = np.random.normal(0, 0.35, n)
+    score = (
+        0.04 * (age - 50) + 0.35 * sex + 0.65 * (cp > 0)
+        + 0.025 * (trestbps - 128) + 0.012 * (chol - 210)
+        + 0.35 * fbs - 0.02 * (thalach - 145) + 0.75 * exang + noise
     )
-    target = (risk_score > 0.35).astype(int)
+    target = (score > 0.55).astype(int)
 
     df = pd.DataFrame({
         "age": age, "sex": sex, "cp": cp, "trestbps": trestbps,
         "chol": chol, "fbs": fbs, "thalach": thalach, "exang": exang,
         "target": target
     })
-    df.to_csv(path, index=False)
+    df.to_csv("datasets/heart.csv", index=False)
     return df
 
 
 def get_diabetes_data():
-    path = "datasets/diabetes.csv"
-    if os.path.exists(path):
-        return pd.read_csv(path)
+    n = 1200
+    is_risk = (np.random.rand(n) < 0.35).astype(int)
+    pregnancies = np.random.randint(0, 10, n)
+    glucose = np.where(is_risk == 1, np.random.randint(138, 220, n), np.random.randint(75, 132, n))
+    bp = np.where(is_risk == 1, np.random.randint(78, 112, n), np.random.randint(60, 86, n))
+    bmi = np.round(np.where(is_risk == 1, np.random.uniform(27.0, 42.0, n), np.random.uniform(18.5, 28.0, n)), 1)
+    dpf = np.round(np.where(is_risk == 1, np.random.uniform(0.45, 1.8, n), np.random.uniform(0.10, 0.65, n)), 3)
+    age = np.where(is_risk == 1, np.random.randint(36, 75, n), np.random.randint(21, 52, n))
 
-    n = 1000
-    pregnancies = np.random.randint(0, 12, n)
-    glucose = np.random.randint(70, 210, n)
-    bp = np.random.randint(50, 120, n)
-    bmi = np.round(np.random.uniform(18.0, 46.0, n), 1)
-    dpf = np.round(np.random.uniform(0.08, 2.1, n), 3)  # Diabetes pedigree
-    age = np.random.randint(21, 75, n)
-
-    risk_score = (
-        0.042 * (glucose - 118)
-        + 0.085 * (bmi - 27)
-        + 0.03 * (age - 38)
-        + 0.65 * (dpf - 0.5)
-        + 0.01 * (bp - 75)
-        + np.random.normal(0, 0.65, n)
+    score = (
+        0.045 * (glucose - 126) + 0.08 * (bmi - 26.5)
+        + 0.025 * (age - 40) + 0.60 * (dpf - 0.5)
+        + 0.01 * (bp - 78) + np.random.normal(0, 0.35, n)
     )
-    target = (risk_score > 0.4).astype(int)
+    target = (score > 0.45).astype(int)
 
     df = pd.DataFrame({
         "pregnancies": pregnancies, "glucose": glucose, "bp": bp,
         "bmi": bmi, "dpf": dpf, "age": age, "target": target
     })
-    df.to_csv(path, index=False)
+    df.to_csv("datasets/diabetes.csv", index=False)
     return df
 
 
 def get_kidney_data():
-    path = "datasets/kidney.csv"
-    if os.path.exists(path):
-        return pd.read_csv(path)
+    """Realistic clinical distribution: ~65% healthy normal baseline, ~35% elevated CKD cases."""
+    n = 1200
+    is_ckd = (np.random.rand(n) < 0.35).astype(int)
 
-    n = 1000
-    age = np.random.randint(18, 80, n)
-    bp = np.random.randint(60, 180, n)
-    sg = np.random.choice([1.005, 1.010, 1.015, 1.020, 1.025], n)  # Specific gravity
-    al = np.random.choice([0, 1, 2, 3, 4], n, p=[0.5, 0.2, 0.15, 0.1, 0.05])  # Albumin
-    bgr = np.random.randint(75, 320, n)  # Blood glucose random
-    bu = np.random.randint(12, 140, n)   # Blood urea
-    sc = np.round(np.random.uniform(0.5, 7.5, n), 2)  # Serum creatinine
-    hemo = np.round(np.random.uniform(7.5, 17.0, n), 1)  # Hemoglobin
-
-    risk_score = (
-        0.95 * (sc - 1.3)
-        + 0.025 * (bu - 38)
-        + 0.55 * al
-        - 0.35 * (hemo - 13.0)
-        + 0.015 * (bp - 110)
-        + np.random.normal(0, 0.6, n)
+    age = np.where(is_ckd == 1, np.random.randint(42, 80, n), np.random.randint(18, 60, n))
+    bp = np.where(is_ckd == 1, np.random.randint(85, 165, n), np.random.randint(65, 92, n))
+    sg = np.where(
+        is_ckd == 1,
+        np.random.choice([1.005, 1.010, 1.015], n),
+        np.random.choice([1.015, 1.020, 1.025], n)
     )
-    target = (risk_score > 0.3).astype(int)
+    al = np.where(
+        is_ckd == 1,
+        np.random.choice([1, 2, 3, 4], n, p=[0.35, 0.30, 0.20, 0.15]),
+        np.random.choice([0, 0, 0, 1], n)
+    )
+    bgr = np.where(is_ckd == 1, np.random.randint(135, 300, n), np.random.randint(78, 138, n))
+    bu = np.where(is_ckd == 1, np.random.randint(42, 135, n), np.random.randint(14, 39, n))
+    sc = np.round(np.where(is_ckd == 1, np.random.uniform(1.45, 6.8, n), np.random.uniform(0.60, 1.22, n)), 2)
+    hemo = np.round(np.where(is_ckd == 1, np.random.uniform(7.8, 12.2, n), np.random.uniform(12.6, 16.5, n)), 1)
+
+    score = (
+        1.35 * (sc - 1.25)
+        + 0.03 * (bu - 40)
+        + 0.65 * al
+        - 0.40 * (hemo - 12.8)
+        + 0.015 * (bp - 90)
+        + np.random.normal(0, 0.35, n)
+    )
+    target = (score > 0.35).astype(int)
 
     df = pd.DataFrame({
         "age": age, "bp": bp, "sg": sg, "al": al,
         "bgr": bgr, "bu": bu, "sc": sc, "hemo": hemo, "target": target
     })
-    df.to_csv(path, index=False)
+    df.to_csv("datasets/kidney.csv", index=False)
     return df
 
 
-# ---------------------------------------------------------
-# 2. MODEL EVALUATION & COMPARISON HELPER
-# ---------------------------------------------------------
-def evaluate_model(name, model, X_train, y_train, X_test, y_test):
+def evaluate_and_calibrate(name, base_model, X_train, y_train, X_test, y_test):
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    cv_recall = cross_val_score(model, X_train, y_train, cv=cv, scoring="recall").mean()
+    cv_recall = cross_val_score(base_model, X_train, y_train, cv=cv, scoring="recall").mean()
 
-    model.fit(X_train, y_train)
-    y_pred = model.predict(X_test)
-    y_prob = model.predict_proba(X_test)[:, 1]
+    base_model.fit(X_train, y_train)
+    calibrated_model = CalibratedClassifierCV(estimator=base_model, cv=5, method="sigmoid")
+    calibrated_model.fit(X_train, y_train)
+
+    pos_idx = list(calibrated_model.classes_).index(1)
+    y_pred = calibrated_model.predict(X_test)
+    y_prob = calibrated_model.predict_proba(X_test)[:, pos_idx]
 
     metrics = {
         "Model": name,
@@ -143,121 +135,100 @@ def evaluate_model(name, model, X_train, y_train, X_test, y_test):
         "5-Fold CV Recall": round(cv_recall * 100, 2),
         "Confusion Matrix": confusion_matrix(y_test, y_pred).tolist()
     }
-    return model, metrics
+    return base_model, calibrated_model, pos_idx, metrics
 
 
-# ---------------------------------------------------------
-# 3. TRAIN ALL 3 DISEASES + SAVE SHAP EXPLAINERS
-# ---------------------------------------------------------
 def train_all():
-    print("\n========================================================")
-    print("  ALEENA AI ENGINE - MODEL TRAINING & EVALUATION REPORT")
-    print("========================================================\n")
-
-    # --- A. HEART DISEASE (Compare 3 Models) ---
+    # 1. HEART
     heart_df = get_heart_data()
     heart_features = ["age", "sex", "cp", "trestbps", "chol", "fbs", "thalach", "exang"]
-    X = heart_df[heart_features]
-    y = heart_df["target"]
-
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, stratify=y, random_state=42)
+    Xh_train, Xh_test, yh_train, yh_test = train_test_split(
+        heart_df[heart_features], heart_df["target"], test_size=0.2, stratify=heart_df["target"], random_state=42
+    )
     scaler_heart = StandardScaler()
-    X_train_s = scaler_heart.fit_transform(X_train)
-    X_test_s = scaler_heart.transform(X_test)
+    Xh_train_s = scaler_heart.fit_transform(Xh_train)
+    Xh_test_s = scaler_heart.transform(Xh_test)
 
     candidates = {
         "Logistic Regression": LogisticRegression(max_iter=1000, random_state=42),
-        "Random Forest": RandomForestClassifier(n_estimators=150, max_depth=8, random_state=42),
+        "Random Forest": RandomForestClassifier(n_estimators=150, max_depth=7, random_state=42),
         "XGBoost": XGBClassifier(n_estimators=120, max_depth=4, learning_rate=0.08, eval_metric="logloss", random_state=42)
     }
 
-    print(">>> HEART DISEASE MODEL COMPARISON (Prioritizing Medical Recall):")
     comparison_rows = []
-    best_heart_model = None
-    best_recall = -1
-    best_name = ""
-
+    best_base, best_cal, best_pos_idx, best_name, best_recall = None, None, 1, "", -1
     for name, clf in candidates.items():
-        trained_clf, m = evaluate_model(name, clf, X_train_s, y_train, X_test_s, y_test)
+        b_clf, c_clf, p_idx, m = evaluate_and_calibrate(name, clf, Xh_train_s, yh_train, Xh_test_s, yh_test)
         comparison_rows.append(m)
         if m["Recall (Sensitivity)"] > best_recall:
             best_recall = m["Recall (Sensitivity)"]
-            best_heart_model = trained_clf
-            best_name = name
+            best_base, best_cal, best_pos_idx, best_name = b_clf, c_clf, p_idx, name
 
-    comp_df = pd.DataFrame(comparison_rows)
-    print(comp_df.to_string(index=False))
-    print(f"\n[SELECTED BEST HEART MODEL]: {best_name} (Recall: {best_recall}%)\n")
-
-    heart_explainer = shap.TreeExplainer(best_heart_model) if best_name != "Logistic Regression" else shap.LinearExplainer(best_heart_model, X_train_s)
+    heart_explainer = shap.TreeExplainer(best_base) if best_name != "Logistic Regression" else shap.LinearExplainer(best_base, Xh_train_s)
     joblib.dump({
-        "model": best_heart_model,
+        "model": best_cal,
+        "base_model": best_base,
+        "pos_class_idx": best_pos_idx,
         "scaler": scaler_heart,
         "features": heart_features,
         "explainer": heart_explainer,
-        "model_name": best_name,
+        "model_name": f"Calibrated {best_name}",
         "metrics": comparison_rows
     }, "models/heart_bundle.pkl")
 
-    # --- B. DIABETES PREDICTION ---
+    # 2. DIABETES
     diab_df = get_diabetes_data()
     diab_features = ["pregnancies", "glucose", "bp", "bmi", "dpf", "age"]
-    Xd = diab_df[diab_features]
-    yd = diab_df["target"]
-
-    Xd_train, Xd_test, yd_train, yd_test = train_test_split(Xd, yd, test_size=0.2, stratify=yd, random_state=42)
+    Xd_train, Xd_test, yd_train, yd_test = train_test_split(
+        diab_df[diab_features], diab_df["target"], test_size=0.2, stratify=diab_df["target"], random_state=42
+    )
     scaler_diab = StandardScaler()
     Xd_train_s = scaler_diab.fit_transform(Xd_train)
     Xd_test_s = scaler_diab.transform(Xd_test)
 
-    diab_model, diab_m = evaluate_model(
-        "Logistic Regression (Diabetes)",
+    diab_base, diab_cal, diab_pos_idx, diab_m = evaluate_and_calibrate(
+        "Calibrated Logistic Regression",
         LogisticRegression(max_iter=1000, random_state=42),
         Xd_train_s, yd_train, Xd_test_s, yd_test
     )
-    print(">>> DIABETES MODEL METRICS:")
-    print(pd.DataFrame([diab_m]).to_string(index=False), "\n")
-
-    diab_explainer = shap.LinearExplainer(diab_model, Xd_train_s)
     joblib.dump({
-        "model": diab_model,
+        "model": diab_cal,
+        "base_model": diab_base,
+        "pos_class_idx": diab_pos_idx,
         "scaler": scaler_diab,
         "features": diab_features,
-        "explainer": diab_explainer,
-        "model_name": "Logistic Regression",
+        "explainer": shap.LinearExplainer(diab_base, Xd_train_s),
+        "model_name": "Calibrated Logistic Regression",
         "metrics": [diab_m]
     }, "models/diabetes_bundle.pkl")
 
-    # --- C. KIDNEY DISEASE PREDICTION ---
+    # 3. KIDNEY
     kid_df = get_kidney_data()
     kid_features = ["age", "bp", "sg", "al", "bgr", "bu", "sc", "hemo"]
-    Xk = kid_df[kid_features]
-    yk = kid_df["target"]
-
-    Xk_train, Xk_test, yk_train, yk_test = train_test_split(Xk, yk, test_size=0.2, stratify=yk, random_state=42)
+    Xk_train, Xk_test, yk_train, yk_test = train_test_split(
+        kid_df[kid_features], kid_df["target"], test_size=0.2, stratify=kid_df["target"], random_state=42
+    )
     scaler_kid = StandardScaler()
     Xk_train_s = scaler_kid.fit_transform(Xk_train)
     Xk_test_s = scaler_kid.transform(Xk_test)
 
-    kid_model, kid_m = evaluate_model(
-        "Random Forest (Kidney)",
-        RandomForestClassifier(n_estimators=150, max_depth=8, random_state=42),
+    kid_base, kid_cal, kid_pos_idx, kid_m = evaluate_and_calibrate(
+        "Calibrated Random Forest",
+        RandomForestClassifier(n_estimators=150, max_depth=7, random_state=42),
         Xk_train_s, yk_train, Xk_test_s, yk_test
     )
-    print(">>> CHRONIC KIDNEY DISEASE MODEL METRICS:")
-    print(pd.DataFrame([kid_m]).to_string(index=False), "\n")
-
-    kid_explainer = shap.TreeExplainer(kid_model)
     joblib.dump({
-        "model": kid_model,
+        "model": kid_cal,
+        "base_model": kid_base,
+        "pos_class_idx": kid_pos_idx,
         "scaler": scaler_kid,
         "features": kid_features,
-        "explainer": kid_explainer,
-        "model_name": "Random Forest",
+        "explainer": shap.TreeExplainer(kid_base),
+        "model_name": "Calibrated Random Forest",
         "metrics": [kid_m]
     }, "models/kidney_bundle.pkl")
 
-    print("All models & SHAP explainers saved successfully in 'models/' folder!")
+    print("All calibrated models trained & saved successfully!")
 
 
 if __name__ == "__main__":

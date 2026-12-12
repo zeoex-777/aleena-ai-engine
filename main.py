@@ -125,6 +125,7 @@ DEPT_KEYWORDS = {
 
 
 def has_keyword_match(clause: str, kw: str) -> int:
+    """Use word boundaries for ASCII terms so 'fits' never matches 'benefits'."""
     if kw.isascii():
         m = re.search(r"\b" + re.escape(kw) + r"\b", clause)
         return m.start() if m else -1
@@ -164,6 +165,7 @@ def decide_urgency(text: str, answers: List[Answer], age: int, pregnant: bool):
     t = text.lower()
     ans = {a.id: a.value for a in answers}
 
+    # Check if mental health crisis is also present even when physical emergency triggers first
     is_mh = any(positive_clauses(t, kw) for kw, _, mh in HARD_FLAGS if mh)
 
     for qid, v in ans.items():
@@ -177,6 +179,7 @@ def decide_urgency(text: str, answers: List[Answer], age: int, pregnant: bool):
     urgency, reason, pending = "routine", "", None
     for kw, qid in SOFT_FLAGS.items():
         for clause in positive_clauses(t, kw):
+            # Unanswered direct chest pain in single-turn triage escalates to emergency unless negated
             if (
                 any(w in clause for w in SEVERE_WORDS)
                 or (pregnant and qid == "heavy_bleeding")
@@ -243,7 +246,9 @@ def triage(req: TriageRequest, x_api_key: Optional[str] = Header(default=None)):
             f"{reason}. Immediate support is available: call Tele-MANAS 14416 or emergency 108/112."
             if reason else "Immediate mental health support is available: call Tele-MANAS 14416."
         )
-        advice_ml = "അടിയന്തര സഹായത്തിന് ഉടൻ Tele-MANAS 14416 അല്ലെങ്കിൽ 108 / 112 വിളിക്കുക."
+        advice_ml = (
+            "അടിയന്തര സഹായത്തിന് ഉടൻ Tele-MANAS 14416 അല്ലെങ്കിൽ 108 / 112 വിളിക്കുക."
+        )
     else:
         advice_en = reason if reason else f"Recommended department: {pred_dept}."
         advice_ml = reason if reason else f"നിർദ്ദേശിക്കുന്ന വിഭാഗം: {pred_dept}."
@@ -284,6 +289,7 @@ def assess_risk(req: RiskRequest, x_api_key: Optional[str] = Header(default=None
     acute_symptoms = int(inp.get("acute_symptoms", 0) or 0)
     exang = int(inp.get("exang", 0) or 0)
 
+    # 1. Acute resting symptoms -> Emergency suppression
     if acute_symptoms == 1:
         return {
             "disease": disease,
@@ -296,6 +302,7 @@ def assess_risk(req: RiskRequest, x_api_key: Optional[str] = Header(default=None
             "message": "Acute resting symptoms detected. Seek immediate emergency care.",
         }
 
+    # 2. Exercise-induced angina -> Urgent suppression
     if exang == 1:
         return {
             "disease": disease,
@@ -308,6 +315,7 @@ def assess_risk(req: RiskRequest, x_api_key: Optional[str] = Header(default=None
             "message": "Exertional symptoms detected. Same-day clinical review recommended.",
         }
 
+    # 3. Domain / Demographic calibration guards
     if disease == "heart" and age < 25:
         return {
             "disease": disease,
@@ -332,6 +340,7 @@ def assess_risk(req: RiskRequest, x_api_key: Optional[str] = Header(default=None
             "message": "Model cohort is calibrated for female screening records only.",
         }
 
+    # 4. Optional laboratory fields check
     optional_keys = ["chol", "fbs", "thalach"]
     missing_optional = any(inp.get(k) is None for k in optional_keys)
 

@@ -9,7 +9,7 @@ API_KEY = os.getenv("ALEENA_API_KEY", "")
 
 
 # ---------------------------------------------------------
-# 1. MODELS
+# 1. REQUEST MODELS
 # ---------------------------------------------------------
 class Answer(BaseModel):
     id: str
@@ -30,7 +30,7 @@ class RiskRequest(BaseModel):
 
 
 # ---------------------------------------------------------
-# 2. RULE-BASED TRIAGE ENGINE (SEVERITY & NEGATION AWARE)
+# 2. RULE-BASED TRIAGE ENGINE (SEVERITY, CLAUSE & NEGATION AWARE)
 # ---------------------------------------------------------
 CLAUSE_SPLIT = re.compile(r"[,.;?!/\n]|\b(?:but|and|however|pakshe)\b")
 NEG_WORDS = {"no", "not", "without", "never", "don't", "dont"}
@@ -55,6 +55,7 @@ HARD_FLAGS = [
     ("suicide", "Mental health crisis", True),
     ("self harm", "Mental health crisis", True),
     ("മരിക്കാൻ തോന്നുന്നു", "Mental health crisis", True),
+    ("marikkaan thonnunnu", "Mental health crisis", True),
 ]
 
 SOFT_FLAGS = {
@@ -123,10 +124,17 @@ DEPT_KEYWORDS = {
 }
 
 
+def has_keyword_match(clause: str, kw: str) -> int:
+    if kw.isascii():
+        m = re.search(r"\b" + re.escape(kw) + r"\b", clause)
+        return m.start() if m else -1
+    return clause.find(kw)
+
+
 def positive_clauses(t: str, kw: str) -> List[str]:
     out = []
     for clause in CLAUSE_SPLIT.split(t):
-        i = clause.find(kw)
+        i = has_keyword_match(clause, kw)
         if i == -1:
             continue
         before = clause[:i].split()[-3:]
@@ -156,19 +164,25 @@ def decide_urgency(text: str, answers: List[Answer], age: int, pregnant: bool):
     t = text.lower()
     ans = {a.id: a.value for a in answers}
 
+    is_mh = any(positive_clauses(t, kw) for kw, _, mh in HARD_FLAGS if mh)
+
     for qid, v in ans.items():
         if qid in SCREEN and v == "yes":
-            return "emergency", SCREEN[qid]["reason"], False, None
+            return "emergency", SCREEN[qid]["reason"], is_mh, None
 
     for kw, reason, mh in HARD_FLAGS:
         if positive_clauses(t, kw):
-            return "emergency", reason, mh, None
+            return "emergency", reason, (mh or is_mh), None
 
     urgency, reason, pending = "routine", "", None
     for kw, qid in SOFT_FLAGS.items():
         for clause in positive_clauses(t, kw):
-            if any(w in clause for w in SEVERE_WORDS) or (pregnant and qid == "heavy_bleeding"):
-                return "emergency", SCREEN[qid]["reason"], False, None
+            if (
+                any(w in clause for w in SEVERE_WORDS)
+                or (pregnant and qid == "heavy_bleeding")
+                or (qid == "chest_pain_now" and "chest_pain_now" not in ans)
+            ):
+                return "emergency", SCREEN[qid]["reason"], is_mh, None
             if ans.get(qid) != "no":
                 urgency = "urgent"
                 reason = f"{SCREEN[qid]['reason']} reported — needs same-day review"
@@ -187,11 +201,12 @@ def decide_urgency(text: str, answers: List[Answer], age: int, pregnant: bool):
     if pending is None and "breath_severe" not in ans:
         pending = "breath_severe"
 
-    return urgency, reason, False, pending
+    return urgency, reason, is_mh, pending
 
 
 def verify_api_key(x_api_key: Optional[str]):
-    if API_KEY and x_api_key != API_KEY:
+    expected = os.getenv("ALEENA_API_KEY", API_KEY)
+    if expected and x_api_key != expected:
         raise HTTPException(status_code=401, detail="Invalid API Key")
 
 
@@ -223,8 +238,15 @@ def triage(req: TriageRequest, x_api_key: Optional[str] = Header(default=None)):
         "insufficient_info": "Insufficient",
     }[urgency]
 
-    advice_en = reason if reason else f"Recommended department: {pred_dept}."
-    advice_ml = reason if reason else f"നിർദ്ദേശിക്കുന്ന വിഭാഗം: {pred_dept}."
+    if is_mh:
+        advice_en = (
+            f"{reason}. Immediate support is available: call Tele-MANAS 14416 or emergency 108/112."
+            if reason else "Immediate mental health support is available: call Tele-MANAS 14416."
+        )
+        advice_ml = "അടിയന്തര സഹായത്തിന് ഉടൻ Tele-MANAS 14416 അല്ലെങ്കിൽ 108 / 112 വിളിക്കുക."
+    else:
+        advice_en = reason if reason else f"Recommended department: {pred_dept}."
+        advice_ml = reason if reason else f"നിർദ്ദേശിക്കുന്ന വിഭാഗം: {pred_dept}."
 
     return {
         "urgency_code": urgency,
@@ -258,59 +280,92 @@ def assess_risk(req: RiskRequest, x_api_key: Optional[str] = Header(default=None
     except (ValueError, TypeError):
         age = 45.0
 
-    # Out-of-domain pediatric age check (e.g., age 20 for adult cardiac model)
+    sex = inp.get("sex", 0)
+    acute_symptoms = int(inp.get("acute_symptoms", 0) or 0)
+    exang = int(inp.get("exang", 0) or 0)
+
+    if acute_symptoms == 1:
+        return {
+            "disease": disease,
+            "severity_tier": "emergency",
+            "prediction_status": "Not Available",
+            "show_score": False,
+            "show_percent": False,
+            "reduced_reliability": False,
+            "risk_band": "Emergency",
+            "message": "Acute resting symptoms detected. Seek immediate emergency care.",
+        }
+
+    if exang == 1:
+        return {
+            "disease": disease,
+            "severity_tier": "urgent",
+            "prediction_status": "Not Available",
+            "show_score": False,
+            "show_percent": False,
+            "reduced_reliability": False,
+            "risk_band": "Urgent",
+            "message": "Exertional symptoms detected. Same-day clinical review recommended.",
+        }
+
     if disease == "heart" and age < 25:
         return {
             "disease": disease,
-            "prediction_status": "not_available",
-            "risk_band": "Not Applicable",
-            "suppressed": True,
-            "message": "Adult cardiovascular risk model is calibrated for ages 25+.",
+            "severity_tier": "routine",
+            "prediction_status": "Not Available",
+            "show_score": False,
+            "show_percent": False,
+            "reduced_reliability": False,
+            "risk_band": "Not Available",
+            "message": "Adult cardiovascular screening is calibrated for ages 25 and above.",
         }
 
-    # Acute resting symptom / exang suppression checks
-    resting_chest_pain = bool(inp.get("resting_chest_pain", False))
-    exang = int(inp.get("exang", 0) or 0)
-    if resting_chest_pain or exang == 1:
+    if disease == "diabetes" and sex == 1:
         return {
             "disease": disease,
-            "prediction_status": "suppressed_acute",
-            "risk_band": "Urgent Clinical Review",
-            "suppressed": True,
-            "message": "Active symptoms detected; numeric risk score suppressed in favor of clinical evaluation.",
+            "severity_tier": "routine",
+            "prediction_status": "Not Available",
+            "show_score": False,
+            "show_percent": False,
+            "reduced_reliability": False,
+            "risk_band": "Not Available",
+            "message": "Model cohort is calibrated for female screening records only.",
         }
 
-    # Baseline validated screening calculation
+    optional_keys = ["chol", "fbs", "thalach"]
+    missing_optional = any(inp.get(k) is None for k in optional_keys)
+
     score = 0
     if age >= 55:
         score += 2
     elif age >= 45:
         score += 1
 
-    if disease == "diabetes":
-        glucose = float(inp.get("glucose", 100) or 100)
-        bmi = float(inp.get("bmi", 24) or 24)
-        if glucose >= 140 or bmi >= 30:
-            score += 3
-        elif glucose >= 115 or bmi >= 26:
-            score += 1
-    else:
-        chol = float(inp.get("chol", 200) or 200)
-        trestbps = float(inp.get("trestbps", 120) or 120)
-        if chol >= 240 or trestbps >= 145:
-            score += 3
-        elif chol >= 210 or trestbps >= 130:
-            score += 1
+    trestbps = float(inp.get("trestbps") or 120)
+    if trestbps >= 145:
+        score += 2
+    elif trestbps >= 130:
+        score += 1
 
-    risk_band = "High Risk" if score >= 4 else ("Moderate Risk" if score >= 2 else "Low Risk")
+    if inp.get("chol") is not None and float(inp["chol"]) >= 240:
+        score += 2
+    if inp.get("fbs") is not None and int(inp["fbs"]) == 1:
+        score += 1
+    if inp.get("thalach") is not None and float(inp["thalach"]) <= 130:
+        score += 1
+
+    risk_band = "High" if score >= 5 else ("Moderate" if score >= 3 else "Low")
 
     return {
         "disease": disease,
-        "prediction_status": "validated",
+        "severity_tier": "routine",
+        "prediction_status": "Validated",
+        "show_score": True,
+        "show_percent": not missing_optional,
+        "reduced_reliability": missing_optional,
         "risk_band": risk_band,
-        "suppressed": False,
         "factors": [
-            {"feature": "Age", "impact": "Moderate" if age >= 45 else "Low"},
-            {"feature": "Clinical Markers", "impact": risk_band},
+            {"feature": "Age", "impact": "High" if age >= 55 else "Low"},
+            {"feature": "Blood Pressure", "impact": "High" if trestbps >= 145 else "Low"},
         ],
     }

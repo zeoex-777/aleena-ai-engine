@@ -1,0 +1,119 @@
+{
+  "departments": [
+    {
+      "id": "General Medicine",
+      "aliases": ["fever", "pani", "പനി", "fatigue", "ക്ഷീണം", "weakness", "body ache", "ശരീരവേദന", "cold", "ജലദോഷം", "viral"],
+      "follow_up_focus": ["duration of fever/symptoms", "exact temperature if measured", "chills, body ache, or headache", "hydration and ability to drink fluids"]
+    },
+    {
+      "id": "Cardiology",
+      "aliases": ["chest pain", "നെഞ്ചുവേദന", "nenju vedana", "palpitations", "നെഞ്ചിടിപ്പ്", "irregular heartbeat", "hypertension", "bp"],
+      "follow_up_focus": ["pain at rest vs exertion", "radiation to arm, jaw, or back", "sweating, dizziness, or breathlessness", "history of heart disease or high BP"]
+    },
+    {
+      "id": "Gastroenterology",
+      "aliases": ["abdominal pain", "stomach pain", "വയറുവേദന", "vayar vedana", "acidity", "ഗ്യാസ്", "vomiting", "ഛർദ്ദി", "diarrhea", "വയറിളക്കം", "constipation", "മലബന്ധം", "jaundice", "മഞ്ഞപ്പിത്തം"],
+      "follow_up_focus": ["exact location (upper, lower right, lower left, central)", "onset (sudden vs gradual) and duration", "relation to food or bowel movements", "severity, vomiting, blood in stool/vomit, or fever"]
+    },
+    {
+      "id": "Pulmonology",
+      "aliases": ["cough", "ചുമ", "chuma", "wheezing", "വലിവ്", "asthma", "ആസ്ത്മ", "shortness of breath", "ശ്വാസംമുട്ടൽ", "sputum", "കഫം"],
+      "follow_up_focus": ["duration of cough", "dry vs productive sputum", "breathing difficulty at rest or lying flat", "fever or chest tightness"]
+    },
+    {
+      "id": "Neurology",
+      "aliases": ["headache", "തലവേദന", "thalavedana", "migraine", "മൈഗ്രേൻ", "dizziness", "തലകറക്കം", "numbness", "മരവിപ്പ്", "tremor", "വിറയൽ", "seizure", "അപസ്മാരം"],
+      "follow_up_focus": ["one-sided vs whole head", "sudden thunderclap onset vs gradual", "nausea, light sensitivity, or vision changes", "weakness, numbness, or speech difficulty"]
+    },
+    {
+      "id": "Orthopedics",
+      "aliases": ["joint pain", "സന്ധിവേദന", "back pain", "നടുവേദന", "nadu vedana", "knee pain", "കാൽമുട്ട് വേദന", "fracture", "ഒടിവ്", "sprain", "ഉളുക്ക്", "neck pain", "കഴുത്തുവേദന"],
+      "follow_up_focus": ["history of fall or injury", "swelling, redness, or inability to bear weight", "pain radiating down legs or arms", "duration and stiffness"]
+    },
+    {
+      "id": "Dermatology",
+      "aliases": ["skin rash", "ചൊറിച്ചിൽ", "itching", "acne", "മുഖക്കുരു", "hair fall", "മുടികൊഴിച്ചിൽ", "eczema", "fungal", "തടിപ്പ്", "allergy skin"],
+      "follow_up_focus": ["location and spread of rash", "itching, pain, or pus", "new soaps, foods, or medicines", "duration"]
+    },
+    {
+      "id": "ENT",
+      "aliases": ["ear pain", "ചെവിവേദന", "chevi vedana", "sore throat", "തൊണ്ടവേദന", "thonda vedana", "sinus", "സൈനസ്", "nasal block", "മൂക്കടപ്പ്", "hearing loss", "tonsil"],
+      "follow_up_focus": ["ear discharge or hearing reduction", "difficulty swallowing or voice change", "facial pain or nasal congestion", "fever and duration"]
+    },
+    {
+      "id": "Ophthalmology",
+      "aliases": ["eye pain", "കണ്ണുവേദന", "kannu vedana", "red eye", "കണ്ണ് ചുവപ്പ്", "blurred vision", "കാഴ്ച മങ്ങൽ", "watering eye", "കണ്ണീർ", "cataract"],
+      "follow_up_focus": ["one eye or both eyes", "sudden vs gradual vision change", "eye injury, chemical exposure, or discharge", "pain when looking at light"]
+    },
+    {
+      "id": "Pediatrics",
+      "aliases": ["child fever", "കുഞ്ഞിന് പനി", "kunjinu pani", "baby cough", "infant vomiting", "child rash"],
+      "follow_up_focus": ["child's exact age", "feeding and urine output", "activity level vs lethargy", "duration of fever"]
+    },
+    {
+      "id": "Gynecology & Obstetrics",
+      "aliases": ["period pain", "ആർത്തവ വേദന", "irregular periods", "pregnancy", "ഗർഭം", "vaginal bleeding", "white discharge", "pcos"],
+      "follow_up_focus": ["possibility of pregnancy", "last menstrual period date", "amount of bleeding or severe cramps", "fever or dizziness"]
+    },
+    {
+      "id": "Endocrinology",
+      "aliases": ["diabetes", "പ്രമേഹം", "sugar", "ഷുഗർ", "thyroid", "തൈറോയ്ഡ്", "weight gain", "weight loss", "hormone"],
+      "follow_up_focus": ["recent blood sugar or TSH values", "excessive thirst or frequent urination", "current medications", "dizziness or sweating"]
+    },
+    {
+      "id": "Urology",
+      "aliases": ["burning urination", "മൂത്രമൊഴിക്കുമ്പോൾ എരിച്ചിൽ", "frequent urination", "kidney stone", "മൂത്രത്തിൽ കല്ല്", "blood in urine", "urine block"],
+      "follow_up_focus": ["burning or pain while passing urine", "flank/side back pain", "blood in urine or inability to pass urine", "fever or chills"]
+    },
+    {
+      "id": "Nephrology",
+      "aliases": ["kidney disease", "വൃക്കരോഗം", "creatinine", "swelling legs", "കാലിൽ നീര്", "foamy urine", "dialysis"],
+      "follow_up_focus": ["swelling around eyes or ankles", "reduced urine output", "history of diabetes or high BP", "recent creatinine report"]
+    },
+    {
+      "id": "Dental",
+      "aliases": ["toothache", "പല്ലുവേദന", "pallu vedana", "gum swelling", "മോണയിൽ നീര്", "cavity", "wisdom tooth"],
+      "follow_up_focus": ["localized tooth pain vs cheek swelling", "sensitivity to hot/cold", "fever or difficulty opening mouth", "duration"]
+    },
+    {
+      "id": "Psychiatry",
+      "aliases": ["anxiety", "ഉത്കണ്ഠ", "depression", "വിഷാദം", "insomnia", "ഉറക്കമില്ലായ്മ", "panic attack", "stress", "മാനസിക സമ്മർദ്ദം"],
+      "follow_up_focus": ["sleep and appetite changes", "duration of symptoms", "impact on daily activities", "safety and self-harm screening"]
+    },
+    {
+      "id": "General Surgery",
+      "aliases": ["hernia", "ഹെർണിയ", "lump", "മുഴ", "piles", "പൈൽസ്", "fistula", "appendix", "gallstone", "abscess"],
+      "follow_up_focus": ["location and size of swelling/lump", "pain, redness, or fever", "whether lump increases on coughing", "duration"]
+    },
+    {
+      "id": "Oncology",
+      "aliases": ["cancer", "കാൻസർ", "tumor", "biopsy", "chemotherapy", "unexplained weight loss"],
+      "follow_up_focus": ["existing diagnosis or biopsy report", "location of lump or persistent symptom", "unexplained weight loss or bleeding"]
+    },
+    {
+      "id": "Rheumatology",
+      "aliases": ["arthritis", "വാതം", "autoimmune", "lupus", "morning stiffness", "multiple joint swelling"],
+      "follow_up_focus": ["multiple small joints affected", "morning stiffness lasting >30 minutes", "swelling or skin rashes", "duration"]
+    },
+    {
+      "id": "Hematology",
+      "aliases": ["anemia", "രക്തക്കുറവ്", "low hemoglobin", "bleeding disorder", "bruising easily", "platelet"],
+      "follow_up_focus": ["fatigue or pale skin", "unusual bruising or prolonged bleeding", "recent CBC/hemoglobin report"]
+    },
+    {
+      "id": "Infectious Diseases",
+      "aliases": ["dengue", "ഡെങ്കിപ്പനി", "malaria", "typhoid", "leptospirosis", "എലിപ്പനി", "chickenpox", "ചിക്കൻപോക്സ്", "tb"],
+      "follow_up_focus": ["high fever with severe body/eye pain", "exposure to stagnant water or mosquito bites", "rash or bleeding gums", "duration"]
+    },
+    {
+      "id": "Physical Medicine & Rehabilitation",
+      "aliases": ["physiotherapy", "ഫിസിയോതെറാപ്പി", "stroke rehab", "muscle weakness", "post surgery rehab"],
+      "follow_up_focus": ["mobility limitations", "previous injury or surgery", "pain level during movement"]
+    },
+    {
+      "id": "Emergency Medicine",
+      "aliases": ["accident", "അപകടം", "poison", "വിഷം", "unconscious", "ബോധരഹിത", "severe bleeding", "അമിത രക്തസ്രാവം", "heart attack", "stroke"],
+      "follow_up_focus": ["immediate emergency escalation"]
+    }
+  ]
+}

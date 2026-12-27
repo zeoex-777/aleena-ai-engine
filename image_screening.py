@@ -6,6 +6,8 @@ import google.generativeai as genai
 router = APIRouter(prefix="/ai", tags=["AI Image Screening"])
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
 
@@ -62,7 +64,7 @@ Respond ONLY with a valid JSON object (no markdown, no backticks):
 
     try:
         model = genai.GenerativeModel(
-            model_name="gemini-2.0-flash",
+            model_name=GEMINI_MODEL,
             generation_config={"response_mime_type": "application/json", "temperature": 0.2},
         )
         image_part = {"mime_type": content_type, "data": content}

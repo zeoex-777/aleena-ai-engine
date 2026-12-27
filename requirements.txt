@@ -7,3 +7,6 @@ joblib==1.4.2
 numpy==1.26.4
 pandas==2.2.3
 pydantic==2.10.4
+pymupdf
+python-multipart
+google-generativeai

@@ -10,3 +10,5 @@ pydantic==2.10.4
 pymupdf
 python-multipart
 google-generativeai
+tensorflow-cpu
+pillow

@@ -131,7 +131,7 @@ async def screen_image(
                 "category": category,
                 "summary": summary,
                 "observations": [
-                    f"Top ML match: {ml_result['predicted_code']} - {ml_result['predicted_label']} ({ml_result['confidence']}%)",
+                    f"Top ML match: {ml_result['predicted_class']} - {ml_result['predicted_label']} ({ml_result['confidence']}%)",
                     f"Priority level: {ml_result['risk_flag']}",
                 ],
                 "recommended_department": recommended_dept,
@@ -145,7 +145,7 @@ async def screen_image(
     if ml_result is not None:
         ml_context = f"""
 Auxiliary ML Model Output (HAM10000 EfficientNetB0 - preliminary signal only, NOT a diagnosis):
-- Top predicted pattern: {ml_result['predicted_code']} ({ml_result['predicted_label']}) at {ml_result['confidence']}% confidence
+- Top predicted pattern: {ml_result['predicted_class']} ({ml_result['predicted_label']}) at {ml_result['confidence']}% confidence
 - Priority flag: {ml_result['risk_flag']}
 Use this only as supportive context alongside your visual quality check; never present it as a confirmed diagnosis.
 """
@@ -195,7 +195,7 @@ Respond ONLY with a valid JSON object (no markdown, no backticks):
                 "category": category,
                 "summary": f"Preliminary ML screening completed ({ml_result['predicted_label']}, {ml_result['confidence']}%). Please consult a Dermatologist for verification.",
                 "observations": [
-                    f"Top ML match: {ml_result['predicted_code']} - {ml_result['predicted_label']} ({ml_result['confidence']}%)",
+                    f"Top ML match: {ml_result['predicted_class']} - {ml_result['predicted_label']} ({ml_result['confidence']}%)",
                     f"Priority level: {ml_result['risk_flag']}",
                 ],
                 "recommended_department": recommended_dept,

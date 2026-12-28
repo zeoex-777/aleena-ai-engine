@@ -1,8 +1,10 @@
 import os
 import json
 import fitz  # PyMuPDF
+from typing import Optional
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 import google.generativeai as genai
+from clinical_rules import apply_clinical_rules
 
 router = APIRouter(prefix="/ai", tags=["AI Report Analyzer"])
 
@@ -25,7 +27,9 @@ def extract_pdf_text(file_bytes: bytes) -> str:
 @router.post("/analyze-report")
 async def analyze_report(
     file: UploadFile = File(...),
-    language: str = Form("en"),  # "en" or "ml"
+    language: str = Form("en"),             # "en" or "ml"
+    patient_age: Optional[int] = Form(None),
+    patient_sex: Optional[str] = Form(None),
 ):
     if not GEMINI_API_KEY:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured on server.")
@@ -37,9 +41,16 @@ async def analyze_report(
     content_type = (file.content_type or "").lower()
     lang_name = "Malayalam" if language.lower().startswith("ml") else "English"
 
+    profile_note = ""
+    if patient_age is not None:
+        profile_note += f"Patient age: {patient_age} years. "
+    if patient_sex:
+        profile_note += f"Patient sex: {patient_sex}. "
+
     system_prompt = f"""
 You are an expert medical report explanation assistant for the Aleena Care app.
 Analyze the uploaded medical report and explain it clearly in simple, everyday {lang_name}.
+{profile_note}
 
 STRICT RULES:
 1. Extract ONLY values, units, and reference ranges explicitly written in the report. NEVER invent or guess missing values, units, or reference ranges.
@@ -90,8 +101,8 @@ Respond ONLY with a valid JSON object (no markdown, no backticks):
         else:
             raise HTTPException(status_code=400, detail="Unsupported file type. Upload PDF, JPG, or PNG.")
 
-        raw_text = response.text.strip()
-        return json.loads(raw_text)
+        parsed = json.loads(response.text.strip())
+        return apply_clinical_rules(parsed, patient_age=patient_age, patient_sex=patient_sex)
 
     except HTTPException:
         raise

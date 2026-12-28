@@ -38,32 +38,35 @@ async def analyze_report(
     lang_name = "Malayalam" if language.lower().startswith("ml") else "English"
 
     system_prompt = f"""
-You are a medical report explanation assistant for the Aleena Care app.
-Analyze the uploaded medical report and explain it clearly in {lang_name}.
+You are an expert medical report explanation assistant for the Aleena Care app.
+Analyze the uploaded medical report and explain it clearly in simple, everyday {lang_name}.
 
 STRICT RULES:
-1. Extract ONLY values, units, and reference ranges explicitly present in the report. NEVER invent or guess values or reference ranges.
-2. Mark each parameter as "Normal", "High", "Low", or "Needs Verification" strictly using the report's own reference range.
-3. If any value is blurry or unclear, mark status as "Needs Verification".
-4. Do NOT diagnose any disease or prescribe any medicine.
-5. Keep "summary" concise (2-3 simple sentences) so it can be read aloud via Text-to-Speech.
-6. Recommend the most relevant department from: General Medicine, Cardiology, Endocrinology, Nephrology, Gastroenterology, Hematology, Dermatology, Dental.
+1. Extract ONLY values, units, and reference ranges explicitly written in the report. NEVER invent or guess missing values, units, or reference ranges.
+2. If a unit is missing in the report, set "unit" to "Unit unavailable".
+3. If a reference range is missing in the report, set "reference_range" to "Reference range unavailable" and set "status" to "Needs Verification".
+4. If a reference range IS present in the report, strictly compare the value against it and mark "status" as "Normal", "High", or "Low".
+5. For EVERY extracted parameter, provide a short, easy-to-understand "explanation" in {lang_name} explaining what that test measures (e.g., for Blood Pressure -> measure of blood pressure; for Creatinine -> test used to evaluate kidney function).
+6. Do NOT diagnose any disease or prescribe any medicine.
+7. Keep "summary" concise (2-3 simple sentences) so it can be read aloud via Text-to-Speech.
+8. Recommend the most relevant department from: General Medicine, Cardiology, Endocrinology, Nephrology, Gastroenterology, Hematology, Dermatology, Dental.
 
 Respond ONLY with a valid JSON object (no markdown, no backticks):
 {{
-  "report_type": "e.g., Blood Test / CBC / Lipid Profile",
+  "report_type": "e.g., Medical Examination Report / Blood Test / CBC",
   "summary": "Simple spoken-friendly summary in {lang_name}",
   "parameters": [
     {{
       "name": "Test name",
       "value": "Extracted value",
-      "unit": "Unit",
-      "reference_range": "Reference range from report or Not specified",
-      "status": "Normal | High | Low | Needs Verification"
+      "unit": "Unit or Unit unavailable",
+      "reference_range": "Reference range from report or Reference range unavailable",
+      "status": "Normal | High | Low | Needs Verification",
+      "explanation": "Short 1-sentence explanation in {lang_name} of what this test measures"
     }}
   ],
   "recommended_department": "Department name",
-  "disclaimer": "AI explanation is not a medical diagnosis. Please consult a doctor."
+  "disclaimer": "AI-generated explanation. Not a medical diagnosis. Please consult a doctor."
 }}
 """
 

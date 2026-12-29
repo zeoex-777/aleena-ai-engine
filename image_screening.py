@@ -76,6 +76,75 @@ def check_image_quality(image_bytes: bytes):
     return True, "ok", "Image quality is acceptable."
 
 
+def _find_last_conv_layer(model):
+    """Find the last 4D convolutional layer inside EfficientNetB0 (supports nested models)."""
+    for layer in reversed(model.layers):
+        if hasattr(layer, "layers"):  # nested base model like efficientnetb0
+            nested = _find_last_conv_layer(layer)
+            if nested is not None:
+                return nested
+        try:
+            if len(layer.output_shape) == 4:
+                return layer.name
+        except Exception:
+            continue
+    return None
+
+
+def _apply_jet_colormap(heatmap_2d: np.ndarray) -> np.ndarray:
+    """Convert normalized 0..1 heatmap into an RGB jet-like colormap using NumPy only."""
+    h = np.clip(heatmap_2d, 0.0, 1.0)
+    r = np.clip(1.5 - np.abs(4.0 * h - 3.0), 0.0, 1.0)
+    g = np.clip(1.5 - np.abs(4.0 * h - 2.0), 0.0, 1.0)
+    b = np.clip(1.5 - np.abs(4.0 * h - 1.0), 0.0, 1.0)
+    return (np.stack([r, g, b], axis=-1) * 255).astype(np.uint8)
+
+
+def generate_gradcam_base64(image_bytes: bytes, model, class_index: int) -> str:
+    """Generate Grad-CAM overlay image as base64 JPEG string (no OpenCV needed)."""
+    if tf is None or model is None:
+        return ""
+    try:
+        orig_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        input_img = orig_img.resize((224, 224))
+        img_array = np.expand_dims(np.array(input_img, dtype=np.float32), axis=0)
+
+        last_conv_name = _find_last_conv_layer(model)
+        if not last_conv_name:
+            return ""
+
+        grad_model = tf.keras.models.Model(
+            inputs=model.inputs,
+            outputs=[model.get_layer(last_conv_name).output, model.output],
+        )
+
+        with tf.GradientTape() as tape:
+            conv_outputs, predictions = grad_model(img_array)
+            loss = predictions[:, class_index]
+
+        grads = tape.gradient(loss, conv_outputs)
+        if grads is None:
+            return ""
+
+        pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
+        conv_outputs = conv_outputs[0]
+        heatmap = tf.reduce_sum(conv_outputs * pooled_grads, axis=-1)
+        heatmap = tf.maximum(heatmap, 0) / (tf.math.reduce_max(heatmap) + 1e-8)
+        heatmap = heatmap.numpy()
+
+        # Resize heatmap to original image size and overlay
+        hm_rgb = _apply_jet_colormap(heatmap)
+        hm_pil = Image.fromarray(hm_rgb).resize(orig_img.size, Image.BILINEAR)
+        overlay = Image.blend(orig_img, hm_pil, alpha=0.45)
+
+        buf = io.BytesIO()
+        overlay.save(buf, format="JPEG", quality=82)
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+    except Exception as e:
+        print(f"Grad-CAM skipped: {e}")
+        return ""
+
+
 def predict_skin_lesion(image_bytes: bytes):
     model = get_skin_model()
     if model is None:
@@ -108,6 +177,7 @@ def predict_skin_lesion(image_bytes: bytes):
             for code, prob in top_3
         ],
         "all_probabilities": all_probs,
+        "gradcam_base64": generate_gradcam_base64(image_bytes, model, pred_idx),
     }
 
 

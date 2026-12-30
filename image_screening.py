@@ -396,7 +396,9 @@ Respond ONLY with a valid JSON object (no markdown, no backticks):
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Image screening failed: {str(e)}")
-        @router.post("/vision-questions")
+
+
+@router.post("/vision-questions")
 async def vision_questions(
     file: UploadFile = File(...),
     category: str = Form("Skin"),

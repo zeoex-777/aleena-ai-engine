@@ -396,3 +396,190 @@ Respond ONLY with a valid JSON object (no markdown, no backticks):
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Image screening failed: {str(e)}")
+        @router.post("/vision-questions")
+async def vision_questions(
+    file: UploadFile = File(...),
+    category: str = Form("Skin"),
+    language: str = Form("ml"),
+):
+    """Step 1: Validate image, detect modality/body region, and generate adaptive follow-up questions."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty image uploaded.")
+    content_type = (file.content_type or "image/jpeg").lower()
+    if not content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Please upload a valid JPG or PNG image.")
+
+    lang_is_ml = language.lower().startswith("ml")
+    lang_name = "Malayalam" if lang_is_ml else "English"
+
+    # Gate A: Quality check
+    quality_ok, q_status, q_msg = check_image_quality(content)
+    if not quality_ok:
+        return {
+            "status": q_status,
+            "quality_ok": False,
+            "message": (
+                "ചിത്രത്തിന്റെ വ്യക്തത കുറവാണ് അല്ലെങ്കിൽ വെളിച്ചം ശരിയല്ല. ദയവായി വീണ്ടും ഫോട്ടോ എടുക്കുക."
+                if (lang_is_ml and q_status == "retake")
+                else q_msg
+            ),
+            "questions": [],
+        }
+
+    if not GEMINI_API_KEY:
+        fallback_qs = (
+            [
+                {"id": "duration", "question": "എത്ര ദിവസമായി ഈ പ്രശ്നം ശ്രദ്ധയിൽപ്പെട്ടിട്ട്?", "options": ["1-3 ദിവസം", "4-7 ദിവസം", "1 ആഴ്ചയിൽ കൂടുതൽ"]},
+                {"id": "pain", "question": "വേദനയോ നീർവീക്കമോ ഉണ്ടോ?", "options": ["ഉണ്ട്", "ഇല്ല", "ഉറപ്പില്ല"]},
+                {"id": "injury", "question": "അടുത്തിടെ വീഴ്ചയോ പരിക്കോ ഉണ്ടായിട്ടുണ്ടോ?", "options": ["ഉണ്ട്", "ഇല്ല", "ഉറപ്പില്ല"]},
+            ]
+            if lang_is_ml
+            else [
+                {"id": "duration", "question": "How long have you noticed this issue?", "options": ["1-3 days", "4-7 days", "More than 1 week"]},
+                {"id": "pain", "question": "Do you have pain or swelling?", "options": ["Yes", "No", "Not sure"]},
+                {"id": "injury", "question": "Was there any recent injury or fall?", "options": ["Yes", "No", "Not sure"]},
+            ]
+        )
+        return {
+            "status": "ok",
+            "quality_ok": True,
+            "visual_preview": "Preliminary visual check ready.",
+            "questions": fallback_qs,
+        }
+
+    prompt = f"""
+You are an adaptive clinical intake assistant for Aleena Care.
+User selected category: {category}
+Language: {lang_name}
+
+Inspect the image and:
+1. Check if it is a valid single medical photo or medical scan (Skin photo, Dental photo, Eye photo, X-Ray, MRI, or CT scan). Reject memes, cars, unrelated objects, or multi-image collages.
+2. Identify the likely modality (e.g., Skin Photo, X-Ray, MRI, CT Scan, Dental Photo, Eye Photo) and body region (e.g., Wrist, Chest, Brain, Knee, Forearm).
+3. Generate 3 to 4 concise, relevant follow-up symptom questions tailored to what you see.
+
+Return ONLY valid JSON (no markdown):
+{{
+  "status": "ok" or "invalid",
+  "modality": "Skin Photo / X-Ray / MRI / CT Scan / Dental / Eye",
+  "body_region": "e.g., Wrist / Chest / Brain / Face / Hand",
+  "message": "Short reason if invalid, else brief 1-sentence visual observation in {lang_name}",
+  "questions": [
+    {{
+      "id": "q1",
+      "question": "Short question in {lang_name}",
+      "options": ["Option 1", "Option 2", "Option 3"]
+    }}
+  ]
+}}
+"""
+    try:
+        model = genai.GenerativeModel(
+            model_name=GEMINI_MODEL,
+            generation_config={"response_mime_type": "application/json", "temperature": 0.2},
+        )
+        resp = model.generate_content([prompt, {"mime_type": content_type, "data": content}])
+        data = json.loads(resp.text.strip())
+        data["quality_ok"] = data.get("status") == "ok"
+        return data
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Question generation failed: {str(e)}")
+
+
+@router.post("/vision-analyze")
+async def vision_analyze(
+    file: UploadFile = File(...),
+    category: str = Form("Skin"),
+    language: str = Form("ml"),
+    symptoms_json: str = Form("{}"),
+    age: str = Form(""),
+    history: str = Form(""),
+):
+    """Step 2: Structured multimodal screening for Skin, Dental, Eye, X-Ray, MRI, and CT scans."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty image uploaded.")
+    content_type = (file.content_type or "image/jpeg").lower()
+    lang_is_ml = language.lower().startswith("ml")
+    lang_name = "Malayalam" if lang_is_ml else "English"
+
+    # Run EfficientNetB0 + Grad-CAM ONLY for Skin photos
+    ml_result = None
+    if category.lower() == "skin":
+        try:
+            ml_result = predict_skin_lesion(content)
+        except Exception as e:
+            print(f"ML signal skipped: {e}")
+
+    ml_context = ""
+    if ml_result and ml_result.get("confidence", 0) >= 55.0:
+        ml_context = (
+            f"\nAuxiliary HAM10000 EfficientNetB0 pattern: {ml_result['predicted_label']} "
+            f"({ml_result['predicted_class']}), model score {ml_result['confidence']}% "
+            f"(preliminary signal only, not a confirmed probability).\n"
+        )
+
+    prompt = f"""
+You are a cautious multimodal clinical screening and radiology intake assistant for Aleena Care.
+User selected category: {category}
+Respond in: {lang_name}
+Patient Age: {age or "Not provided"}
+Reported Medical History: {history or "Not provided"}
+Reported Symptoms / Answers: {symptoms_json}
+{ml_context}
+
+SMART DEPARTMENT ROUTING RULES:
+- Bone/joint/wrist/knee/spine/fracture X-Ray or MRI -> "Orthopedics"
+- Chest X-Ray / lung scan -> "Pulmonology"
+- Brain/head MRI or CT / nerve scan -> "Neurology"
+- Abdomen/liver/kidney CT or scan -> "Gastroenterology" or "Nephrology"
+- Heart/ECG/cardiac -> "Cardiology"
+- Skin lesion/rash -> "Dermatology"
+- Teeth/gums -> "Dental"
+- Eye -> "Ophthalmology"
+- Use "General Medicine" ONLY when no specific region/specialty fits.
+
+STRICT SAFETY RULES:
+1. Identify the exact "modality" (X-Ray / MRI / CT Scan / Skin Photo / Dental / Eye) and "body_region".
+2. For X-Ray / MRI / CT scans, include detailed anatomical observations (e.g., bone alignment, joint space, visible hardware/implants, soft tissue) in "visual_findings" — DO NOT give just a 1-line summary.
+3. Combine visible findings with reported symptoms to suggest 2-3 POSSIBLE conditions (differential screening).
+4. NEVER give a confirmed diagnosis or claim clinical certainty.
+5. For each possible condition, briefly explain what visible/symptom evidence supports it.
+6. Highlight any red flags requiring urgent medical care.
+7. Keep "summary" clear (2-4 sentences) for Text-to-Speech.
+
+Return ONLY valid JSON (no markdown):
+{{
+  "status": "ok",
+  "category": "{category}",
+  "modality": "Detected modality",
+  "body_region": "Detected body region",
+  "summary": "Clear spoken-friendly summary in {lang_name}",
+  "visual_findings": [
+    "Detailed anatomical/visual observation 1",
+    "Detailed anatomical/visual observation 2",
+    "Detailed anatomical/visual observation 3"
+  ],
+  "possible_conditions": [
+    {{
+      "name": "Possible condition name",
+      "supporting_evidence": "Why it is considered based on visible image + symptoms"
+    }}
+  ],
+  "urgency": "routine" or "priority" or "urgent",
+  "red_flags": ["Any urgent warning sign if present, else empty list"],
+  "recommended_department": "Exact matching specialty from the routing rules above",
+  "disclaimer": "Preliminary multimodal AI screening only. Not a medical diagnosis. Specialist verification is required."
+}}
+"""
+    try:
+        model = genai.GenerativeModel(
+            model_name=GEMINI_MODEL,
+            generation_config={"response_mime_type": "application/json", "temperature": 0.2},
+        )
+        resp = model.generate_content([prompt, {"mime_type": content_type, "data": content}])
+        result = json.loads(resp.text.strip())
+        result["ml_screening"] = ml_result
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Multimodal screening failed: {str(e)}")

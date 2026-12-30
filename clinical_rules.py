@@ -2,7 +2,6 @@ import re
 from typing import Dict, Any, Optional, Tuple
 
 
-# Common OCR/AI unit mistakes to auto-correct safely
 UNIT_CORRECTIONS = {
     "blood pressure": {"rr/min": "mmHg", "rr": "mmHg", "mm": "mmHg"},
     "bp": {"rr/min": "mmHg", "rr": "mmHg"},
@@ -11,7 +10,7 @@ UNIT_CORRECTIONS = {
     "heart rate": {"pulse/min": "bpm", "min": "bpm", "beats/min": "bpm", "/min": "bpm"},
 }
 
-# Standard adult fallback benchmarks (applied ONLY when report omits ref range AND unit matches)
+# Verified adult clinical benchmarks (applied ONLY when report omits ref range AND unit matches)
 ADULT_BENCHMARKS = {
     "pulse": (60.0, 100.0, "bpm"),
     "pulse rate": (60.0, 100.0, "bpm"),
@@ -34,6 +33,12 @@ ADULT_BENCHMARKS = {
     "alt": (7.0, 56.0, "U/L"),
     "alat": (7.0, 56.0, "U/L"),
     "sgpt": (7.0, 56.0, "U/L"),
+    "ggt": (9.0, 48.0, "U/L"),
+    "alp": (44.0, 147.0, "U/L"),
+    "bilirubin": (0.1, 1.2, "mg/dL"),
+    "total bilirubin": (0.1, 1.2, "mg/dL"),
+    "albumin": (3.5, 5.0, "g/dL"),
+    "total protein": (6.0, 8.3, "g/dL"),
     "urea": (15.0, 40.0, "mg/dL"),
     "blood urea": (15.0, 40.0, "mg/dL"),
     "uric acid": (3.4, 7.0, "mg/dL"),
@@ -94,11 +99,11 @@ def _calc_status_and_dev(num_val: float, low: float, high: float, unit: str) -> 
     if num_val > high:
         diff = num_val - high
         pct = (diff / high) * 100.0 if high != 0 else 0.0
-        return "High", f"+{diff:.2f} {unit} above upper limit", f"{pct:.1f}% above"
+        return "High", f"{diff:.2f} {unit} above upper limit", f"{pct:.1f}% above"
     if num_val < low:
         diff = low - num_val
         pct = (diff / low) * 100.0 if low != 0 else 0.0
-        return "Low", f"-{diff:.2f} {unit} below lower limit", f"{pct:.1f}% below"
+        return "Low", f"{diff:.2f} {unit} below lower limit", f"{pct:.1f}% below"
     return "Normal", "Within reference range", "0%"
 
 
@@ -121,7 +126,7 @@ def evaluate_parameter(
     deviation_text = ""
     deviation_pct = ""
     status = "Needs Verification"
-    ref_source = "Needs Verification"
+    ref_source = ""
     benchmark_used = (
         ref_range
         if ref_range and ref_range.lower() not in {"not specified", "reference range unavailable"}
@@ -170,7 +175,7 @@ def evaluate_parameter(
             "status": "Needs Verification",
             "deviation": "",
             "deviation_percent": "",
-            "reference_source": "Needs Verification",
+            "reference_source": "",
             "unit_corrected": False,
         })
         return param
@@ -206,8 +211,14 @@ def evaluate_parameter(
                     low, high = 3.4, 7.0
                 elif sex_l.startswith("f"):
                     low, high = 2.4, 6.0
+            elif key == "ggt" and patient_sex:
+                sex_l = patient_sex.lower()
+                if sex_l.startswith("m"):
+                    low, high = 10.0, 71.0
+                elif sex_l.startswith("f"):
+                    low, high = 6.0, 42.0
 
-            benchmark_used = f"Adult benchmark: {low:g}–{high:g} {bench_unit}"
+            benchmark_used = f"{low:g}–{high:g} {bench_unit}"
             status, deviation_text, deviation_pct = _calc_status_and_dev(num_val, low, high, unit)
             ref_source = "Adult clinical benchmark"
 

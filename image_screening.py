@@ -48,8 +48,8 @@ def get_skin_model():
     return _skin_model
 
 
-def check_image_quality(image_bytes: bytes):
-    """Gate A: Lightweight quality check using Pillow + NumPy (no OpenCV needed)."""
+def check_image_quality(image_bytes: bytes, category: str = "Skin"):
+    """Gate A: Category-aware quality check (no OpenCV needed)."""
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     except Exception:
@@ -57,20 +57,29 @@ def check_image_quality(image_bytes: bytes):
 
     w, h = img.size
     if w < 100 or h < 100:
-        return False, "retake", "Image resolution is too low. Please take a closer, clearer photo."
+        return False, "retake", "Image resolution is too low. Please upload a clearer, higher-resolution image."
 
     gray = img.convert("L")
     gray_arr = np.array(gray, dtype=np.float32)
+    cat_l = (category or "").lower()
+    is_radiology = cat_l in {"x-ray", "xray", "mri", "ct", "ct scan", "auto"}
 
     mean_brightness = float(np.mean(gray_arr))
-    if mean_brightness < 35:
-        return False, "retake", "Image is too dark. Please retake the photo in good lighting."
-    if mean_brightness > 235:
-        return False, "retake", "Image is overexposed / too bright. Please avoid harsh flash."
+    std_contrast = float(np.std(gray_arr))
+
+    if is_radiology:
+        # X-Ray / MRI / CT naturally have dark backgrounds; check contrast instead of strict darkness
+        if mean_brightness < 5 or mean_brightness > 250 or std_contrast < 10.0:
+            return False, "retake", "Scan image appears blank or lacks usable contrast. Please upload a clearer scan."
+    else:
+        if mean_brightness < 35:
+            return False, "retake", "Image is too dark. Please retake the photo in good lighting."
+        if mean_brightness > 235:
+            return False, "retake", "Image is overexposed / too bright. Please avoid harsh flash."
 
     edges = gray.filter(ImageFilter.FIND_EDGES)
     edge_var = float(np.var(np.array(edges, dtype=np.float32)))
-    if edge_var < 25.0:
+    if edge_var < (15.0 if is_radiology else 25.0):
         return False, "retake", "Image appears too blurry or flat. Please focus clearly on the affected area."
 
     return True, "ok", "Image quality is acceptable."
@@ -132,7 +141,6 @@ def generate_gradcam_base64(image_bytes: bytes, model, class_index: int) -> str:
         heatmap = tf.maximum(heatmap, 0) / (tf.math.reduce_max(heatmap) + 1e-8)
         heatmap = heatmap.numpy()
 
-        # Resize heatmap to original image size and overlay
         hm_rgb = _apply_jet_colormap(heatmap)
         hm_pil = Image.fromarray(hm_rgb).resize(orig_img.size, Image.BILINEAR)
         overlay = Image.blend(orig_img, hm_pil, alpha=0.45)
@@ -184,7 +192,7 @@ def predict_skin_lesion(image_bytes: bytes):
 @router.post("/screen-image")
 async def screen_image(
     file: UploadFile = File(...),
-    category: str = Form("Skin"),   # "Skin" or "Dental"
+    category: str = Form("Skin"),   # "Skin", "Dental", "X-Ray", "MRI", "CT Scan", etc.
     language: str = Form("en"),     # "en" or "ml"
 ):
     content = await file.read()
@@ -197,14 +205,14 @@ async def screen_image(
 
     lang_is_ml = language.lower().startswith("ml")
     lang_name = "Malayalam" if lang_is_ml else "English"
-    dept_map = {"skin": "Dermatology", "dental": "Dental"}
+    dept_map = {"skin": "Dermatology", "dental": "Dental", "eye": "Ophthalmology"}
     recommended_dept = dept_map.get(category.lower(), "General Medicine")
 
-    # ── GATE A: Image Quality Check ──
-    quality_ok, q_status, q_msg = check_image_quality(content)
+    # ── GATE A: Category-aware Image Quality Check ──
+    quality_ok, q_status, q_msg = check_image_quality(content, category)
     if not quality_ok:
         summary_text = (
-            "ചിത്രത്തിന്റെ വ്യക്തത കുറവാണ് അല്ലെങ്കിൽ വെളിച്ചം ശരിയല്ല. ദയവായി നല്ല വെളിച്ചത്തിൽ വീണ്ടും ഫോട്ടോ എടുക്കുക."
+            "ചിത്രത്തിന്റെ വ്യക്തത കുറവാണ് അല്ലെങ്കിൽ വെളിച്ചം ശരിയല്ല. ദയവായി വീണ്ടും ഫോട്ടോ എടുക്കുക."
             if (lang_is_ml and q_status == "retake")
             else q_msg
         )
@@ -228,9 +236,9 @@ You are a strict medical image validator for Aleena Care.
 User selected category: {category}
 
 Carefully inspect the image for:
-- Is it a real close-up photo of a human body part?
+- Is it a real close-up photo of a human body part OR a valid medical scan (X-Ray, MRI, CT)?
 - Does it contain MULTIPLE sub-images, a grid, a collage, text labels, arrows, or infographic design?
-- Does it match the selected category ({category})?
+- Does it match the selected category ({category})? (If category is "Auto", set matches_category to true.)
 
 Return ONLY a valid JSON object (no markdown):
 {{
@@ -250,7 +258,6 @@ Return ONLY a valid JSON object (no markdown):
         except Exception as e:
             print(f"Gate B check failed: {e}")
 
-    # Fail-safe: If Gate B could not run, DO NOT run EfficientNetB0
     if gate_b is None:
         return {
             "status": "inconclusive",
@@ -267,7 +274,6 @@ Return ONLY a valid JSON object (no markdown):
             "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
         }
 
-    # Reject non-medical or collage images BEFORE calling EfficientNetB0
     if not gate_b.get("is_valid_medical_image", True) or gate_b.get("is_collage", False):
         reason = gate_b.get("rejection_reason") or (
             "Multiple images/collage detected. Please upload a single close-up photo of one affected area."
@@ -289,8 +295,7 @@ Return ONLY a valid JSON object (no markdown):
             "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
         }
 
-    # Reject category mismatch (e.g., dental image inside Skin tab)
-    if not gate_b.get("matches_category", True):
+    if category.lower() != "auto" and not gate_b.get("matches_category", True):
         reason = gate_b.get("rejection_reason") or f"Image does not match the selected '{category}' category."
         return {
             "status": "unsupported",
@@ -316,7 +321,6 @@ Return ONLY a valid JSON object (no markdown):
         except Exception as e:
             print(f"EfficientNetB0 prediction skipped: {e}")
 
-    # Determine final API status
     if category.lower() == "skin" and not is_supported_lesion:
         final_status = "unsupported"
     elif ml_result is not None and ml_result["confidence"] < 55.0:
@@ -324,7 +328,6 @@ Return ONLY a valid JSON object (no markdown):
     else:
         final_status = "ok"
 
-    # ── Final Explanation (Gemini Vision + ML context) ──
     if not GEMINI_API_KEY:
         return {
             "status": final_status,
@@ -363,23 +366,36 @@ Category selected by user: {category}
 Respond in: {lang_name}
 Screening status: {final_status}
 {ml_context}
+
+SMART DEPARTMENT ROUTING RULES:
+- Bone/joint/wrist/knee/spine/fracture X-Ray or MRI -> "Orthopedics"
+- Chest X-Ray / lung scan -> "Pulmonology"
+- Brain/head MRI or CT / nerve scan -> "Neurology"
+- Abdomen/liver/kidney CT or scan -> "Gastroenterology" or "Nephrology"
+- Heart/ECG/cardiac -> "Cardiology"
+- Skin lesion/rash -> "Dermatology"
+- Teeth/gums -> "Dental"
+- Eye -> "Ophthalmology"
+
 STRICT SAFETY RULES:
-1. Describe ONLY visible, objective observations (color, texture, redness, swelling).
-2. NEVER diagnose cancer, infection, cavities, or any disease. Always state doctor verification is required.
-3. Keep "summary" concise (2-3 simple sentences) for Text-to-Speech.
-4. Set "recommended_department" to "{recommended_dept}".
+1. Identify the exact "modality" and "body_region".
+2. Describe ONLY visible, objective observations.
+3. NEVER diagnose cancer, infection, cavities, or any disease. Always state doctor verification is required.
+4. Keep "summary" concise (2-3 simple sentences) for Text-to-Speech.
 
 Respond ONLY with a valid JSON object (no markdown, no backticks):
 {{
   "status": "{final_status}",
   "quality_ok": true,
   "category": "{category}",
+  "modality": "Detected modality (e.g., X-Ray, MRI, CT Scan, Skin Photo, Dental, Eye)",
+  "body_region": "Detected body region (e.g., Wrist, Chest, Brain, Hand, Tooth)",
   "summary": "Brief spoken-friendly visual observation in {lang_name}",
   "observations": [
     "Visible observation 1",
     "Visible observation 2"
   ],
-  "recommended_department": "{recommended_dept}",
+  "recommended_department": "Exact matching specialty from the routing rules above",
   "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required."
 }}
 """
@@ -415,8 +431,8 @@ async def vision_questions(
     lang_is_ml = language.lower().startswith("ml")
     lang_name = "Malayalam" if lang_is_ml else "English"
 
-    # Gate A: Quality check
-    quality_ok, q_status, q_msg = check_image_quality(content)
+    # Gate A: Category-aware quality check
+    quality_ok, q_status, q_msg = check_image_quality(content, category)
     if not quality_ok:
         return {
             "status": q_status,

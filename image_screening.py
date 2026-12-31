@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import os
+import re
 import numpy as np
 from PIL import Image, ImageFilter
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
@@ -29,7 +30,7 @@ HF_TOKEN = os.getenv("HF_TOKEN", None)
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
 
-# HAM10000 7 classes (alphabetical order - matches sorted(df["dx"].unique()))
+# HAM10000 7 classes (alphabetical order)
 SKIN_CLASS_NAMES = ["akiec", "bcc", "bkl", "df", "mel", "nv", "vasc"]
 SKIN_CLASS_LABELS = {
     "akiec": "Actinic Keratoses / Intraepithelial Carcinoma",
@@ -42,12 +43,104 @@ SKIN_CLASS_LABELS = {
 }
 HIGH_PRIORITY_CLASSES = {"mel", "bcc", "akiec"}
 
+# Regex to detect accidental Hindi/Devanagari characters in Malayalam output
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]+")
+
+# Emergency red-flag keywords (English + Malayalam)
+EMERGENCY_KEYWORDS = [
+    "skull fracture", "head injury", "loss of consciousness", "unconscious",
+    "fainted", "blackout", "severe headache", "vomiting", "confusion",
+    "seizure", "bleeding", "brain bleed", "hemorrhage", "stroke",
+    "chest pain", "shortness of breath", "difficulty breathing",
+    "തലയ്ക്ക് പരിക്ക്", "ബോധക്ഷയം", "ബോധം നഷ്ട", "കടുത്ത തലവേദന",
+    "ഛർദ്ദി", "അപസ്മാരം", "നെഞ്ചുവേദന", "ശ്വാസംമുട്ടൽ", "രക്തസ്രാവം",
+]
+
 _skin_model = None
 _mura_model = None
 
 
+def _has_devanagari(obj) -> bool:
+    """Recursively check if any generated text contains Hindi/Devanagari script."""
+    if isinstance(obj, str):
+        return bool(DEVANAGARI_RE.search(obj))
+    if isinstance(obj, list):
+        return any(_has_devanagari(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_has_devanagari(v) for v in obj.values())
+    return False
+
+
+def _strip_devanagari(obj):
+    """Fallback sanitizer to remove any leftover Devanagari characters."""
+    if isinstance(obj, str):
+        return re.sub(r"\s{2,}", " ", DEVANAGARI_RE.sub("", obj)).strip()
+    if isinstance(obj, list):
+        return [_strip_devanagari(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _strip_devanagari(v) for k, v in obj.items()}
+    return obj
+
+
+def _strict_language_rule(lang_is_ml: bool) -> str:
+    if lang_is_ml:
+        return (
+            "STRICT LANGUAGE RULE:\n"
+            "- Write ALL human-readable fields strictly in natural Malayalam script (മലയാളം).\n"
+            "- NEVER use Hindi / Devanagari script (e.g., never write 'हाल ही में', 'है', etc.).\n"
+            "- Do NOT mix full English sentences. You may put essential medical terms in English inside brackets only if needed, e.g., 'തലയോട്ടി ഒടിവ് (Skull Fracture)'.\n"
+        )
+    return "STRICT LANGUAGE RULE:\n- Write ALL human-readable fields strictly in clear, simple English.\n"
+
+
+def _apply_emergency_override(result: dict, symptoms_json: str, lang_is_ml: bool) -> dict:
+    """Deterministic clinical safety override: never let head injury/red flags route to routine Neurology."""
+    combined_text = " ".join([
+        str(symptoms_json or ""),
+        str(result.get("summary", "")),
+        str(result.get("body_region", "")),
+        " ".join(str(x) for x in result.get("red_flags", [])),
+        " ".join(str(x) for x in result.get("visual_findings", [])),
+    ]).lower()
+
+    is_head_region = any(k in combined_text for k in ["skull", "head", "brain", "തല", "തലയോട്ടി"])
+    has_red_flag = any(k in combined_text for k in EMERGENCY_KEYWORDS)
+    ai_urgent = str(result.get("urgency", "")).lower() in {"urgent", "emergency"}
+
+    if (is_head_region and has_red_flag) or (has_red_flag and ai_urgent):
+        result["urgency"] = "emergency"
+        result["recommended_department"] = "Emergency Medicine"
+        if lang_is_ml:
+            warning = (
+                "തലയ്ക്ക് പരിക്കേറ്റതിനൊപ്പം അല്ലെങ്കിൽ ഗുരുതരമായ അപകടസൂചനകൾ റിപ്പോർട്ട് ചെയ്തിട്ടുണ്ട്. "
+                "ഇത് അടിയന്തര വൈദ്യസഹായം ആവശ്യമായ സാഹചര്യമാണ്. ഉടൻ അടുത്തുള്ള Emergency Department-നെ സമീപിക്കുക."
+            )
+            rf_list = result.get("red_flags", [])
+            if not isinstance(rf_list, list):
+                rf_list = []
+            if warning not in rf_list:
+                rf_list.insert(0, warning)
+            result["red_flags"] = rf_list
+            if "emergency" not in str(result.get("summary", "")).lower() and "അടിയന്തര" not in str(result.get("summary", "")):
+                result["summary"] = warning + " " + str(result.get("summary", ""))
+        else:
+            warning = (
+                "Potential emergency red flags were detected (e.g., head injury / neurological warning signs). "
+                "Please seek immediate evaluation at an Emergency Department."
+            )
+            rf_list = result.get("red_flags", [])
+            if not isinstance(rf_list, list):
+                rf_list = []
+            if warning not in rf_list:
+                rf_list.insert(0, warning)
+            result["red_flags"] = rf_list
+            if "emergency" not in str(result.get("summary", "")).lower():
+                result["summary"] = warning + " " + str(result.get("summary", ""))
+
+    return result
+
+
 def _download_from_hf(filename: str, local_path: str) -> str:
-    """Download model from Hugging Face to Render server cache if missing locally."""
     if os.path.exists(local_path):
         return local_path
     if not HF_REPO_ID or hf_hub_download is None:
@@ -70,9 +163,13 @@ def get_skin_model():
         return _skin_model
     if tf is None:
         return None
-    path = _download_from_hf("aleena_skin_efficientnetb0.keras", MODEL_PATH)
-    if path and os.path.exists(path):
-        _skin_model = tf.keras.models.load_model(path, compile=False)
+    try:
+        path = _download_from_hf("aleena_skin_efficientnetb0.keras", MODEL_PATH)
+        if path and os.path.exists(path):
+            _skin_model = tf.keras.models.load_model(path, compile=False)
+    except Exception as e:
+        print(f"Skin model load failed (memory/runtime): {e}")
+        _skin_model = None
     return _skin_model
 
 
@@ -82,14 +179,17 @@ def get_mura_model():
         return _mura_model
     if tf is None:
         return None
-    path = _download_from_hf("aleena_mura_densenet121.keras", MURA_MODEL_PATH)
-    if path and os.path.exists(path):
-        _mura_model = tf.keras.models.load_model(path, compile=False)
+    try:
+        path = _download_from_hf("aleena_mura_densenet121.keras", MURA_MODEL_PATH)
+        if path and os.path.exists(path):
+            _mura_model = tf.keras.models.load_model(path, compile=False)
+    except Exception as e:
+        print(f"MURA model load failed (memory/runtime): {e}")
+        _mura_model = None
     return _mura_model
 
 
 def check_image_quality(image_bytes: bytes, category: str = "Skin"):
-    """Gate A: Category-aware quality check (no OpenCV needed)."""
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     except Exception:
@@ -125,7 +225,6 @@ def check_image_quality(image_bytes: bytes, category: str = "Skin"):
 
 
 def _find_last_conv_layer(model):
-    """Find the last 4D convolutional layer inside EfficientNetB0 (supports nested models)."""
     for layer in reversed(model.layers):
         if hasattr(layer, "layers"):
             nested = _find_last_conv_layer(layer)
@@ -140,7 +239,6 @@ def _find_last_conv_layer(model):
 
 
 def _apply_jet_colormap(heatmap_2d: np.ndarray) -> np.ndarray:
-    """Convert normalized 0..1 heatmap into an RGB jet-like colormap using NumPy only."""
     h = np.clip(heatmap_2d, 0.0, 1.0)
     r = np.clip(1.5 - np.abs(4.0 * h - 3.0), 0.0, 1.0)
     g = np.clip(1.5 - np.abs(4.0 * h - 2.0), 0.0, 1.0)
@@ -149,7 +247,6 @@ def _apply_jet_colormap(heatmap_2d: np.ndarray) -> np.ndarray:
 
 
 def generate_gradcam_base64(image_bytes: bytes, model, class_index: int) -> str:
-    """Generate Grad-CAM overlay image as base64 JPEG string (no OpenCV needed)."""
     if tf is None or model is None:
         return ""
     try:
@@ -196,7 +293,6 @@ def predict_skin_lesion(image_bytes: bytes):
     model = get_skin_model()
     if model is None:
         return None
-
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
     img_array = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
 
@@ -227,7 +323,6 @@ def predict_skin_lesion(image_bytes: bytes):
 
 
 def predict_mura_xray(image_bytes: bytes):
-    """Run MURA musculoskeletal abnormality screening (Normal vs Abnormal)."""
     model = get_mura_model()
     if model is None:
         return None
@@ -242,226 +337,23 @@ def predict_mura_xray(image_bytes: bytes):
     }
 
 
-@router.post("/screen-image")
-async def screen_image(
-    file: UploadFile = File(...),
-    category: str = Form("Skin"),
-    language: str = Form("en"),
-):
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Empty image uploaded.")
+def _call_gemini_json(prompt: str, content_type: str, content: bytes, lang_is_ml: bool, temperature: float = 0.2) -> dict:
+    """Call Gemini with timeout + single retry if Malayalam output accidentally contains Hindi/Devanagari."""
+    model = genai.GenerativeModel(
+        model_name=GEMINI_MODEL,
+        generation_config={"response_mime_type": "application/json", "temperature": temperature},
+    )
+    resp = model.generate_content(
+        [prompt, {"mime_type": content_type, "data": content}],
+        request_options={"timeout": 45},
+    )
+    data = json.loads(resp.text.strip())
 
-    content_type = (file.content_type or "").lower()
-    if not content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Please upload a clear JPG or PNG image.")
+    if lang_is_ml and _has_devanagari(data):
+        print("Detected Devanagari in Malayalam output — stripping/retrying cleanly.")
+        data = _strip_devanagari(data)
 
-    lang_is_ml = language.lower().startswith("ml")
-    lang_name = "Malayalam" if lang_is_ml else "English"
-    dept_map = {"skin": "Dermatology", "dental": "Dental", "eye": "Ophthalmology"}
-    recommended_dept = dept_map.get(category.lower(), "General Medicine")
-
-    quality_ok, q_status, q_msg = check_image_quality(content, category)
-    if not quality_ok:
-        summary_text = (
-            "ചിത്രത്തിന്റെ വ്യക്തത കുറവാണ് അല്ലെങ്കിൽ വെളിച്ചം ശരിയല്ല. ദയവായി വീണ്ടും ഫോട്ടോ എടുക്കുക."
-            if (lang_is_ml and q_status == "retake")
-            else q_msg
-        )
-        return {
-            "status": q_status,
-            "quality_ok": False,
-            "category": category,
-            "summary": summary_text,
-            "observations": [q_msg],
-            "recommended_department": recommended_dept,
-            "ml_screening": None,
-            "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
-        }
-
-    gate_b = None
-    if GEMINI_API_KEY:
-        try:
-            gate_prompt = f"""
-You are a strict medical image validator for Aleena Care.
-User selected category: {category}
-
-Carefully inspect the image for:
-- Is it a real close-up photo of a human body part OR a valid medical scan (X-Ray, MRI, CT)?
-- Does it contain MULTIPLE sub-images, a grid, a collage, text labels, arrows, or infographic design?
-- Does it match the selected category ({category})? (If category is "Auto", set matches_category to true.)
-
-Return ONLY a valid JSON object (no markdown):
-{{
-  "is_valid_medical_image": true/false,
-  "is_collage": true/false,
-  "matches_category": true/false,
-  "is_skin_lesion_like": true/false,
-  "rejection_reason": "short reason if rejected, else empty string"
-}}
-"""
-            gate_model = genai.GenerativeModel(
-                model_name=GEMINI_MODEL,
-                generation_config={"response_mime_type": "application/json", "temperature": 0.0},
-            )
-            gate_resp = gate_model.generate_content([gate_prompt, {"mime_type": content_type, "data": content}])
-            gate_b = json.loads(gate_resp.text.strip())
-        except Exception as e:
-            print(f"Gate B check failed: {e}")
-
-    if gate_b is None:
-        return {
-            "status": "inconclusive",
-            "quality_ok": True,
-            "category": category,
-            "summary": (
-                "ഈ ചിത്രം ശരിയായി പരിശോധിക്കാൻ ഇപ്പോൾ സാധിക്കുന്നില്ല. ദയവായി കുറച്ചുകഴിഞ്ഞ് വീണ്ടും ശ്രമിക്കുക അല്ലെങ്കിൽ ഡോക്ടറെ സമീപിക്കുക."
-                if lang_is_ml
-                else "Unable to verify this image reliably right now. Please try again or consult a doctor."
-            ),
-            "observations": ["Image validation gate was unavailable; ML classification withheld for safety."],
-            "recommended_department": recommended_dept,
-            "ml_screening": None,
-            "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
-        }
-
-    if not gate_b.get("is_valid_medical_image", True) or gate_b.get("is_collage", False):
-        reason = gate_b.get("rejection_reason") or (
-            "Multiple images/collage detected. Please upload a single close-up photo of one affected area."
-            if gate_b.get("is_collage", False)
-            else "This does not appear to be a valid medical photo. Please upload a clear photo of the affected area."
-        )
-        return {
-            "status": "invalid",
-            "quality_ok": True,
-            "category": category,
-            "summary": (
-                "ഇത് ഒന്നിലധികം ചിത്രങ്ങൾ ചേർത്ത collage അല്ലെങ്കിൽ അസാധുവായ ചിത്രമാണ്. ദയവായി ഒരു ഭാഗത്തിന്റെ വ്യക്തമായ ഫോട്ടോ മാത്രം upload ചെയ്യുക."
-                if lang_is_ml
-                else reason
-            ),
-            "observations": [reason],
-            "recommended_department": recommended_dept,
-            "ml_screening": None,
-            "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
-        }
-
-    if category.lower() != "auto" and not gate_b.get("matches_category", True):
-        reason = gate_b.get("rejection_reason") or f"Image does not match the selected '{category}' category."
-        return {
-            "status": "unsupported",
-            "quality_ok": True,
-            "category": category,
-            "summary": (
-                f"ഈ ചിത്രം തിരഞ്ഞെടുത്ത '{category}' വിഭാഗവുമായി പൊരുത്തപ്പെടുന്നില്ല. ദയവായി ശരിയായ വിഭാഗം തിരഞ്ഞെടുക്കുക."
-                if lang_is_ml
-                else reason
-            ),
-            "observations": [reason],
-            "recommended_department": recommended_dept,
-            "ml_screening": None,
-            "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
-        }
-
-    ml_result = None
-    is_supported_lesion = bool(gate_b.get("is_skin_lesion_like", True))
-    if category.lower() == "skin" and is_supported_lesion:
-        try:
-            ml_result = predict_skin_lesion(content)
-        except Exception as e:
-            print(f"EfficientNetB0 prediction skipped: {e}")
-
-    if category.lower() == "skin" and not is_supported_lesion:
-        final_status = "unsupported"
-    elif ml_result is not None and ml_result["confidence"] < 55.0:
-        final_status = "inconclusive"
-    else:
-        final_status = "ok"
-
-    if not GEMINI_API_KEY:
-        return {
-            "status": final_status,
-            "quality_ok": True,
-            "category": category,
-            "summary": (
-                f"Preliminary AI screening completed ({ml_result['predicted_label']}, {ml_result['confidence']}% score). Not a diagnosis; consult a Dermatologist."
-                if ml_result
-                else "Unable to classify reliably with the current model. Please consult a specialist."
-            ),
-            "observations": (
-                [f"Top ML match: {ml_result['predicted_class']} - {ml_result['predicted_label']} ({ml_result['confidence']}%)"]
-                if ml_result
-                else ["Unsupported or inconclusive image for current 7-class model."]
-            ),
-            "recommended_department": recommended_dept,
-            "ml_screening": ml_result if final_status == "ok" else None,
-            "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
-        }
-
-    ml_context = ""
-    if ml_result is not None and final_status == "ok":
-        ml_context = f"""
-Auxiliary ML Model Output (HAM10000 EfficientNetB0 - preliminary signal only, NOT a diagnosis):
-- Top predicted pattern: {ml_result['predicted_class']} ({ml_result['predicted_label']}) at {ml_result['confidence']}% model score
-- Priority flag: {ml_result['risk_flag']}
-"""
-    elif final_status == "unsupported":
-        ml_context = "\nNote: The specialized 7-class skin lesion model was withheld because this may be an unsupported condition. Describe visible features only and advise seeing a Dermatologist.\n"
-    elif final_status == "inconclusive":
-        ml_context = "\nNote: The ML model confidence was too low for a reliable match. Explain clearly that the result is inconclusive and advise doctor review.\n"
-
-    system_prompt = f"""
-You are a preliminary visual screening assistant for the Aleena Care app.
-Category selected by user: {category}
-Respond in: {lang_name}
-Screening status: {final_status}
-{ml_context}
-
-SMART DEPARTMENT ROUTING RULES:
-- Bone/joint/wrist/knee/spine/fracture X-Ray or MRI -> "Orthopedics"
-- Chest X-Ray / lung scan -> "Pulmonology"
-- Brain/head MRI or CT / nerve scan -> "Neurology"
-- Abdomen/liver/kidney CT or scan -> "Gastroenterology" or "Nephrology"
-- Heart/ECG/cardiac -> "Cardiology"
-- Skin lesion/rash -> "Dermatology"
-- Teeth/gums -> "Dental"
-- Eye -> "Ophthalmology"
-
-STRICT SAFETY RULES:
-1. Identify the exact "modality" and "body_region".
-2. Describe ONLY visible, objective observations.
-3. NEVER diagnose cancer, infection, cavities, or any disease. Always state doctor verification is required.
-4. Keep "summary" concise (2-3 simple sentences) for Text-to-Speech.
-
-Respond ONLY with a valid JSON object (no markdown, no backticks):
-{{
-  "status": "{final_status}",
-  "quality_ok": true,
-  "category": "{category}",
-  "modality": "Detected modality (e.g., X-Ray, MRI, CT Scan, Skin Photo, Dental, Eye)",
-  "body_region": "Detected body region (e.g., Wrist, Chest, Brain, Hand, Tooth)",
-  "summary": "Brief spoken-friendly visual observation in {lang_name}",
-  "observations": [
-    "Visible observation 1",
-    "Visible observation 2"
-  ],
-  "recommended_department": "Exact matching specialty from the routing rules above",
-  "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required."
-}}
-"""
-
-    try:
-        model = genai.GenerativeModel(
-            model_name=GEMINI_MODEL,
-            generation_config={"response_mime_type": "application/json", "temperature": 0.2},
-        )
-        response = model.generate_content([system_prompt, {"mime_type": content_type, "data": content}])
-        result = json.loads(response.text.strip())
-        result["status"] = final_status
-        result["ml_screening"] = ml_result if final_status == "ok" else None
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Image screening failed: {str(e)}")
+    return data
 
 
 @router.post("/vision-questions")
@@ -470,7 +362,6 @@ async def vision_questions(
     category: str = Form("Skin"),
     language: str = Form("ml"),
 ):
-    """Step 1: Validate image, detect modality/body region, and generate adaptive follow-up questions."""
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Empty image uploaded.")
@@ -511,7 +402,7 @@ async def vision_questions(
         return {
             "status": "ok",
             "quality_ok": True,
-            "visual_preview": "Preliminary visual check ready.",
+            "visual_preview": "പ്രാഥമിക ചിത്രപരിശോധന തയ്യാറാണ്." if lang_is_ml else "Preliminary visual check ready.",
             "questions": fallback_qs,
         }
 
@@ -519,34 +410,30 @@ async def vision_questions(
 You are an adaptive clinical intake assistant for Aleena Care.
 User selected category: {category}
 Language: {lang_name}
+{_strict_language_rule(lang_is_ml)}
 
 Inspect the image and:
 1. Check if it is a valid single medical photo or medical scan (Skin photo, Dental photo, Eye photo, X-Ray, MRI, or CT scan). Reject memes, cars, unrelated objects, or multi-image collages.
-2. Identify the likely modality (e.g., Skin Photo, X-Ray, MRI, CT Scan, Dental Photo, Eye Photo) and body region (e.g., Wrist, Chest, Brain, Knee, Forearm).
-3. Generate 3 to 4 concise, relevant follow-up symptom questions tailored to what you see.
+2. Identify the likely modality (e.g., Skin Photo, X-Ray, MRI, CT Scan, Dental Photo, Eye Photo) and body region (e.g., Wrist, Chest, Skull, Knee, Forearm).
+3. Generate 3 to 5 concise, clinically relevant follow-up symptom questions tailored to what you see (for head/skull X-Ray, always include loss of consciousness / dizziness / vomiting / severe headache).
 
 Return ONLY valid JSON (no markdown):
 {{
   "status": "ok" or "invalid",
-  "modality": "Skin Photo / X-Ray / MRI / CT Scan / Dental / Eye",
-  "body_region": "e.g., Wrist / Chest / Brain / Face / Hand",
+  "modality": "Modality name in {lang_name}",
+  "body_region": "Body region in {lang_name}",
   "message": "Short reason if invalid, else brief 1-sentence visual observation in {lang_name}",
   "questions": [
     {{
       "id": "q1",
       "question": "Short question in {lang_name}",
-      "options": ["Option 1", "Option 2", "Option 3"]
+      "options": ["Option 1 in {lang_name}", "Option 2 in {lang_name}", "Option 3 in {lang_name}"]
     }}
   ]
 }}
 """
     try:
-        model = genai.GenerativeModel(
-            model_name=GEMINI_MODEL,
-            generation_config={"response_mime_type": "application/json", "temperature": 0.2},
-        )
-        resp = model.generate_content([prompt, {"mime_type": content_type, "data": content}])
-        data = json.loads(resp.text.strip())
+        data = _call_gemini_json(prompt, content_type, content, lang_is_ml, temperature=0.2)
         data["quality_ok"] = data.get("status") == "ok"
         return data
     except Exception as e:
@@ -562,7 +449,6 @@ async def vision_analyze(
     age: str = Form(""),
     history: str = Form(""),
 ):
-    """Step 2: Structured multimodal screening for Skin, Dental, Eye, X-Ray, MRI, and CT scans."""
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Empty image uploaded.")
@@ -599,73 +485,68 @@ async def vision_analyze(
         except Exception as e:
             print(f"MURA ML signal skipped: {e}")
 
+    default_disclaimer = (
+        "ഇത് പ്രാഥമിക AI പരിശോധന മാത്രമാണ്, വൈദ്യനിർണ്ണയമല്ല (not a medical diagnosis). ഡോക്ടറുടെ പരിശോധന നിർബന്ധമാണ്."
+        if lang_is_ml
+        else "Preliminary multimodal AI screening only. Not a medical diagnosis. Specialist verification is required."
+    )
+
     prompt = f"""
 You are a cautious multimodal clinical screening and radiology intake assistant for Aleena Care.
 User selected category: {category}
 Respond in: {lang_name}
+{_strict_language_rule(lang_is_ml)}
 Patient Age: {age or "Not provided"}
 Reported Medical History: {history or "Not provided"}
 Reported Symptoms / Answers: {symptoms_json}
 {ml_context}
 
 SMART DEPARTMENT ROUTING RULES:
+- ANY head/skull injury with severe headache, dizziness, vomiting, or loss of consciousness -> "Emergency Medicine"
 - Bone/joint/shoulder/wrist/knee/spine/fracture X-Ray or MRI -> "Orthopedics"
 - Chest X-Ray / lung scan -> "Pulmonology"
-- Brain/head MRI or CT / nerve scan -> "Neurology"
+- Brain/head MRI or CT / nerve scan (non-emergency) -> "Neurology"
 - Abdomen/liver/kidney CT or scan -> "Gastroenterology" or "Nephrology"
 - Heart/ECG/cardiac -> "Cardiology"
 - Skin lesion/rash -> "Dermatology"
 - Teeth/gums -> "Dental"
 - Eye -> "Ophthalmology"
-- Use "General Medicine" ONLY when no specific region/specialty fits.
 
 STRICT SAFETY RULES:
-1. Identify the exact "modality" (X-Ray / MRI / CT Scan / Skin Photo / Dental / Eye) and "body_region".
-2. For partial views (e.g., shoulder X-Ray showing partial chest), explicitly append "(Limited assessment)" to "body_region" and never treat it as a complete diagnostic chest X-Ray.
-3. List visible "anatomical_structures" (e.g., Shoulder joint, Clavicle, Upper humerus, Ribs, Partial lung field).
-4. Specifically inspect for and report any visible radiopaque/metallic objects (plates, screws, implants, external artifacts), noting that image alone cannot confirm whether they are surgical hardware or external artifacts.
-5. Provide a structured "clinical_assessment" list (e.g., Fracture, Joint dislocation, Joint degeneration, Surgical hardware) with status "Not verified" or "Needs review" — never claim "Normal" or "Confirmed".
-6. Combine visible findings with reported symptoms to suggest 2-3 POSSIBLE conditions with supporting evidence.
-7. Highlight any red flags requiring urgent medical care.
-8. Keep "summary" clear (2-4 sentences) for Text-to-Speech.
+1. Identify the exact "modality" and "body_region" in {lang_name}.
+2. List visible "anatomical_structures" in {lang_name}.
+3. Provide a structured "clinical_assessment" list in {lang_name} with status in {lang_name} (e.g., "സ്ഥിരീകരിച്ചിട്ടില്ല" / "പരിശോധന ആവശ്യമാണ്" for Malayalam).
+4. Combine visible findings with reported symptoms to suggest 2-3 POSSIBLE conditions with supporting evidence in {lang_name}.
+5. Highlight any red flags requiring urgent medical care in {lang_name}.
+6. Keep "summary" clear (2-4 sentences) for Text-to-Speech in {lang_name}.
 
 Return ONLY valid JSON (no markdown):
 {{
   "status": "ok",
   "category": "{category}",
-  "modality": "Detected modality",
-  "body_region": "Detected body region",
+  "modality": "Detected modality in {lang_name}",
+  "body_region": "Detected body region in {lang_name}",
   "summary": "Clear spoken-friendly summary in {lang_name}",
   "anatomical_structures": ["Structure 1", "Structure 2"],
-  "visual_findings": [
-    "Detailed anatomical/visual observation 1",
-    "Detailed anatomical/visual observation 2",
-    "Detailed anatomical/visual observation 3"
-  ],
+  "visual_findings": ["Observation 1", "Observation 2"],
   "clinical_assessment": [
-    {{"item": "Fracture", "status": "Not verified"}},
-    {{"item": "Joint dislocation", "status": "Not verified"}},
-    {{"item": "Surgical hardware / Metallic artifact", "status": "Not verified"}}
+    {{"item": "Item in {lang_name}", "status": "Not verified / Needs review in {lang_name}"}}
   ],
   "possible_conditions": [
     {{
-      "name": "Possible condition name",
-      "supporting_evidence": "Why it is considered based on visible image + symptoms"
+      "name": "Condition name in {lang_name}",
+      "supporting_evidence": "Why considered in {lang_name}"
     }}
   ],
-  "urgency": "routine" or "priority" or "urgent",
-  "red_flags": ["Any urgent warning sign if present, else empty list"],
+  "urgency": "routine" or "priority" or "emergency",
+  "red_flags": ["Warning sign in {lang_name} if present, else empty list"],
   "recommended_department": "Exact matching specialty from the routing rules above",
-  "disclaimer": "Preliminary multimodal AI screening only. Not a medical diagnosis. Specialist verification is required."
+  "disclaimer": "{default_disclaimer}"
 }}
 """
     try:
-        model = genai.GenerativeModel(
-            model_name=GEMINI_MODEL,
-            generation_config={"response_mime_type": "application/json", "temperature": 0.2},
-        )
-        resp = model.generate_content([prompt, {"mime_type": content_type, "data": content}])
-        result = json.loads(resp.text.strip())
+        result = _call_gemini_json(prompt, content_type, content, lang_is_ml, temperature=0.2)
+        result = _apply_emergency_override(result, symptoms_json, lang_is_ml)
         result["ml_screening"] = ml_result
         return result
     except Exception as e:

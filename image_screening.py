@@ -12,11 +12,19 @@ try:
 except ImportError:
     tf = None
 
+try:
+    from huggingface_hub import hf_hub_download
+except ImportError:
+    hf_hub_download = None
+
 router = APIRouter(prefix="/ai", tags=["AI Image Screening"])
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 MODEL_PATH = os.getenv("SKIN_MODEL_PATH", os.path.join("models", "aleena_skin_efficientnetb0.keras"))
+MURA_MODEL_PATH = os.getenv("MURA_MODEL_PATH", os.path.join("models", "aleena_mura_densenet121.keras"))
+HF_REPO_ID = os.getenv("HF_REPO_ID", "")
+HF_TOKEN = os.getenv("HF_TOKEN", None)
 
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
@@ -35,6 +43,25 @@ SKIN_CLASS_LABELS = {
 HIGH_PRIORITY_CLASSES = {"mel", "bcc", "akiec"}
 
 _skin_model = None
+_mura_model = None
+
+
+def _download_from_hf(filename: str, local_path: str) -> str:
+    """Download model from Hugging Face to Render server cache if missing locally."""
+    if os.path.exists(local_path):
+        return local_path
+    if not HF_REPO_ID or hf_hub_download is None:
+        return ""
+    try:
+        print(f"Downloading {filename} from Hugging Face ({HF_REPO_ID})...")
+        return hf_hub_download(
+            repo_id=HF_REPO_ID,
+            filename=filename,
+            token=HF_TOKEN,
+        )
+    except Exception as e:
+        print(f"Hugging Face download failed for {filename}: {e}")
+        return ""
 
 
 def get_skin_model():
@@ -43,9 +70,22 @@ def get_skin_model():
         return _skin_model
     if tf is None:
         return None
-    if os.path.exists(MODEL_PATH):
-        _skin_model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+    path = _download_from_hf("aleena_skin_efficientnetb0.keras", MODEL_PATH)
+    if path and os.path.exists(path):
+        _skin_model = tf.keras.models.load_model(path, compile=False)
     return _skin_model
+
+
+def get_mura_model():
+    global _mura_model
+    if _mura_model is not None:
+        return _mura_model
+    if tf is None:
+        return None
+    path = _download_from_hf("aleena_mura_densenet121.keras", MURA_MODEL_PATH)
+    if path and os.path.exists(path):
+        _mura_model = tf.keras.models.load_model(path, compile=False)
+    return _mura_model
 
 
 def check_image_quality(image_bytes: bytes, category: str = "Skin"):
@@ -68,7 +108,6 @@ def check_image_quality(image_bytes: bytes, category: str = "Skin"):
     std_contrast = float(np.std(gray_arr))
 
     if is_radiology:
-        # X-Ray / MRI / CT naturally have dark backgrounds; check contrast instead of strict darkness
         if mean_brightness < 5 or mean_brightness > 250 or std_contrast < 10.0:
             return False, "retake", "Scan image appears blank or lacks usable contrast. Please upload a clearer scan."
     else:
@@ -88,7 +127,7 @@ def check_image_quality(image_bytes: bytes, category: str = "Skin"):
 def _find_last_conv_layer(model):
     """Find the last 4D convolutional layer inside EfficientNetB0 (supports nested models)."""
     for layer in reversed(model.layers):
-        if hasattr(layer, "layers"):  # nested base model like efficientnetb0
+        if hasattr(layer, "layers"):
             nested = _find_last_conv_layer(layer)
             if nested is not None:
                 return nested
@@ -158,10 +197,8 @@ def predict_skin_lesion(image_bytes: bytes):
     if model is None:
         return None
 
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    img = img.resize((224, 224))
-    img_array = np.array(img, dtype=np.float32)
-    img_array = np.expand_dims(img_array, axis=0)
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
+    img_array = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
 
     preds = model.predict(img_array, verbose=0)[0]
     pred_idx = int(np.argmax(preds))
@@ -189,11 +226,27 @@ def predict_skin_lesion(image_bytes: bytes):
     }
 
 
+def predict_mura_xray(image_bytes: bytes):
+    """Run MURA musculoskeletal abnormality screening (Normal vs Abnormal)."""
+    model = get_mura_model()
+    if model is None:
+        return None
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
+    arr = np.expand_dims(np.array(img, dtype=np.float32) / 255.0, axis=0)
+    prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
+    label = "Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Abnormality Detected"
+    return {
+        "model_used": "DenseNet121 (MURA Musculoskeletal)",
+        "predicted_label": label,
+        "abnormality_score": round(prob_abnormal * 100.0, 2),
+    }
+
+
 @router.post("/screen-image")
 async def screen_image(
     file: UploadFile = File(...),
-    category: str = Form("Skin"),   # "Skin", "Dental", "X-Ray", "MRI", "CT Scan", etc.
-    language: str = Form("en"),     # "en" or "ml"
+    category: str = Form("Skin"),
+    language: str = Form("en"),
 ):
     content = await file.read()
     if not content:
@@ -208,7 +261,6 @@ async def screen_image(
     dept_map = {"skin": "Dermatology", "dental": "Dental", "eye": "Ophthalmology"}
     recommended_dept = dept_map.get(category.lower(), "General Medicine")
 
-    # ── GATE A: Category-aware Image Quality Check ──
     quality_ok, q_status, q_msg = check_image_quality(content, category)
     if not quality_ok:
         summary_text = (
@@ -227,7 +279,6 @@ async def screen_image(
             "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
         }
 
-    # ── GATE B: Fail-Safe Medical / Collage / Category Check ──
     gate_b = None
     if GEMINI_API_KEY:
         try:
@@ -312,7 +363,6 @@ Return ONLY a valid JSON object (no markdown):
             "disclaimer": "Experimental preliminary screening only. Not a medical diagnosis. Doctor verification is required.",
         }
 
-    # ── GATE C: Run EfficientNetB0 ONLY for valid Skin lesion-like images ──
     ml_result = None
     is_supported_lesion = bool(gate_b.get("is_skin_lesion_like", True))
     if category.lower() == "skin" and is_supported_lesion:
@@ -431,7 +481,6 @@ async def vision_questions(
     lang_is_ml = language.lower().startswith("ml")
     lang_name = "Malayalam" if lang_is_ml else "English"
 
-    # Gate A: Category-aware quality check
     quality_ok, q_status, q_msg = check_image_quality(content, category)
     if not quality_ok:
         return {
@@ -521,21 +570,34 @@ async def vision_analyze(
     lang_is_ml = language.lower().startswith("ml")
     lang_name = "Malayalam" if lang_is_ml else "English"
 
-    # Run EfficientNetB0 + Grad-CAM ONLY for Skin photos
+    cat_l = category.lower()
     ml_result = None
-    if category.lower() == "skin":
+    ml_context = ""
+
+    if cat_l == "skin":
         try:
             ml_result = predict_skin_lesion(content)
+            if ml_result and ml_result.get("confidence", 0) >= 55.0:
+                ml_context = (
+                    f"\nAuxiliary HAM10000 EfficientNetB0 pattern: {ml_result['predicted_label']} "
+                    f"({ml_result['predicted_class']}), model score {ml_result['confidence']}% "
+                    f"(preliminary signal only, not a confirmed probability).\n"
+                )
         except Exception as e:
-            print(f"ML signal skipped: {e}")
+            print(f"Skin ML signal skipped: {e}")
 
-    ml_context = ""
-    if ml_result and ml_result.get("confidence", 0) >= 55.0:
-        ml_context = (
-            f"\nAuxiliary HAM10000 EfficientNetB0 pattern: {ml_result['predicted_label']} "
-            f"({ml_result['predicted_class']}), model score {ml_result['confidence']}% "
-            f"(preliminary signal only, not a confirmed probability).\n"
-        )
+    elif cat_l in {"x-ray", "xray", "auto"}:
+        try:
+            mura_res = predict_mura_xray(content)
+            if mura_res:
+                ml_result = mura_res
+                ml_context = (
+                    f"\nAuxiliary MURA DenseNet121 musculoskeletal X-Ray signal: "
+                    f"{mura_res['predicted_label']} (model score {mura_res['abnormality_score']}% — "
+                    f"preliminary screening only, requires radiologist verification).\n"
+                )
+        except Exception as e:
+            print(f"MURA ML signal skipped: {e}")
 
     prompt = f"""
 You are a cautious multimodal clinical screening and radiology intake assistant for Aleena Care.
@@ -547,7 +609,7 @@ Reported Symptoms / Answers: {symptoms_json}
 {ml_context}
 
 SMART DEPARTMENT ROUTING RULES:
-- Bone/joint/wrist/knee/spine/fracture X-Ray or MRI -> "Orthopedics"
+- Bone/joint/shoulder/wrist/knee/spine/fracture X-Ray or MRI -> "Orthopedics"
 - Chest X-Ray / lung scan -> "Pulmonology"
 - Brain/head MRI or CT / nerve scan -> "Neurology"
 - Abdomen/liver/kidney CT or scan -> "Gastroenterology" or "Nephrology"
@@ -559,14 +621,13 @@ SMART DEPARTMENT ROUTING RULES:
 
 STRICT SAFETY RULES:
 1. Identify the exact "modality" (X-Ray / MRI / CT Scan / Skin Photo / Dental / Eye) and "body_region".
-2. For X-Ray / MRI / CT scans, include detailed anatomical observations (e.g., bone alignment, joint space, visible hardware/implants, soft tissue) in "visual_findings" — DO NOT give just a 1-line summary.
-3. Combine visible findings with reported symptoms to suggest 2-3 POSSIBLE conditions (differential screening).
-4. NEVER give a confirmed diagnosis or claim clinical certainty.
-5. For each possible condition, briefly explain what visible/symptom evidence supports it.
-6. Highlight any red flags requiring urgent medical care.
-7. Keep "summary" clear (2-4 sentences) for Text-to-Speech.
-8. Specifically inspect for and report any visible radiopaque/metallic objects (e.g., plates, screws, implants, external artifacts), noting that image alone cannot confirm whether they are surgical hardware or external artifacts.
-9. For partial views (e.g., shoulder X-Ray showing partial chest), explicitly label it as a limited assessment and never treat it as a complete diagnostic chest X-Ray.
+2. For partial views (e.g., shoulder X-Ray showing partial chest), explicitly append "(Limited assessment)" to "body_region" and never treat it as a complete diagnostic chest X-Ray.
+3. List visible "anatomical_structures" (e.g., Shoulder joint, Clavicle, Upper humerus, Ribs, Partial lung field).
+4. Specifically inspect for and report any visible radiopaque/metallic objects (plates, screws, implants, external artifacts), noting that image alone cannot confirm whether they are surgical hardware or external artifacts.
+5. Provide a structured "clinical_assessment" list (e.g., Fracture, Joint dislocation, Joint degeneration, Surgical hardware) with status "Not verified" or "Needs review" — never claim "Normal" or "Confirmed".
+6. Combine visible findings with reported symptoms to suggest 2-3 POSSIBLE conditions with supporting evidence.
+7. Highlight any red flags requiring urgent medical care.
+8. Keep "summary" clear (2-4 sentences) for Text-to-Speech.
 
 Return ONLY valid JSON (no markdown):
 {{
@@ -575,10 +636,16 @@ Return ONLY valid JSON (no markdown):
   "modality": "Detected modality",
   "body_region": "Detected body region",
   "summary": "Clear spoken-friendly summary in {lang_name}",
+  "anatomical_structures": ["Structure 1", "Structure 2"],
   "visual_findings": [
     "Detailed anatomical/visual observation 1",
     "Detailed anatomical/visual observation 2",
     "Detailed anatomical/visual observation 3"
+  ],
+  "clinical_assessment": [
+    {{"item": "Fracture", "status": "Not verified"}},
+    {{"item": "Joint dislocation", "status": "Not verified"}},
+    {{"item": "Surgical hardware / Metallic artifact", "status": "Not verified"}}
   ],
   "possible_conditions": [
     {{

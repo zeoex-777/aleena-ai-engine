@@ -565,6 +565,8 @@ STRICT SAFETY RULES:
 5. For each possible condition, briefly explain what visible/symptom evidence supports it.
 6. Highlight any red flags requiring urgent medical care.
 7. Keep "summary" clear (2-4 sentences) for Text-to-Speech.
+8. Specifically inspect for and report any visible radiopaque/metallic objects (e.g., plates, screws, implants, external artifacts), noting that image alone cannot confirm whether they are surgical hardware or external artifacts.
+9. For partial views (e.g., shoulder X-Ray showing partial chest), explicitly label it as a limited assessment and never treat it as a complete diagnostic chest X-Ray.
 
 Return ONLY valid JSON (no markdown):
 {{

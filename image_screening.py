@@ -25,6 +25,7 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 MODEL_PATH = os.getenv("SKIN_MODEL_PATH", os.path.join("models", "aleena_skin_efficientnetb0.keras"))
 MURA_MODEL_PATH = os.getenv("MURA_MODEL_PATH", os.path.join("models", "aleena_mura_densenet121.keras"))
 SPINE_MODEL_PATH = os.getenv("SPINE_MODEL_PATH", os.path.join("models", "aleena_spine_densenet121.keras"))
+CHEST_MODEL_PATH = os.getenv("CHEST_MODEL_PATH", os.path.join("models", "aleena_chest_densenet121.keras"))
 HF_REPO_ID = os.getenv("HF_REPO_ID", "")
 HF_TOKEN = os.getenv("HF_TOKEN", None)
 
@@ -70,6 +71,13 @@ SPINE_SUPPORTED_REGIONS = [
     "നട്ടെല്ല്", "കഴുത്തിലെ", "മുതുക്", "നട്ടെല്ലി", "വെർട്ടിബ്ര",
 ]
 
+# NIH Chest X-Ray 14 DenseNet121 is trained on chest/lung X-rays only
+CHEST_SUPPORTED_REGIONS = [
+    "chest", "lung", "lungs", "pulmonary", "thorax", "thoracic cavity", "cxr",
+    "rib", "ribs", "heart", "cardiomegaly", "pneumonia", "pleural",
+    "നെഞ്ച്", "നെഞ്ചിൻ", "ശ്വാസകോശം", "ശ്വാസകോശ", "വാരിയെല്ല്",
+]
+
 # HAM10000 7 classes (alphabetical order)
 SKIN_CLASS_NAMES = ["akiec", "bcc", "bkl", "df", "mel", "nv", "vasc"]
 SKIN_CLASS_LABELS = {
@@ -99,6 +107,7 @@ EMERGENCY_KEYWORDS = [
 _skin_model = None
 _mura_model = None
 _spine_model = None
+_chest_model = None
 
 
 def _is_mura_supported_region(body_region: str) -> bool:
@@ -109,6 +118,11 @@ def _is_mura_supported_region(body_region: str) -> bool:
 def _is_spine_supported_region(body_region: str) -> bool:
     r = (body_region or "").lower()
     return any(k in r for k in SPINE_SUPPORTED_REGIONS)
+
+
+def _is_chest_supported_region(body_region: str) -> bool:
+    r = (body_region or "").lower()
+    return any(k in r for k in CHEST_SUPPORTED_REGIONS)
 
 
 def _map_department_id(dept_name: str) -> str:
@@ -268,6 +282,22 @@ def get_spine_model():
         print(f"Spine model load failed (memory/runtime): {e}")
         _spine_model = None
     return _spine_model
+
+
+def get_chest_model():
+    global _chest_model
+    if _chest_model is not None:
+        return _chest_model
+    if tf is None:
+        return None
+    try:
+        path = _download_from_hf("aleena_chest_densenet121.keras", CHEST_MODEL_PATH)
+        if path and os.path.exists(path):
+            _chest_model = tf.keras.models.load_model(path, compile=False)
+    except Exception as e:
+        print(f"Chest model load failed (memory/runtime): {e}")
+        _chest_model = None
+    return _chest_model
 
 
 def check_image_quality(image_bytes: bytes, category: str = "Skin"):
@@ -434,6 +464,22 @@ def predict_spine_xray(image_bytes: bytes):
     }
 
 
+def predict_chest_xray(image_bytes: bytes):
+    model = get_chest_model()
+    if model is None:
+        return None
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
+    arr = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
+    # Note: aleena_chest_densenet121.keras has layers.Rescaling(1.0 / 255.0) built in
+    prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
+    label = "Chest Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Chest Abnormality Detected"
+    return {
+        "model_used": "DenseNet121 (NIH Chest X-Ray 14)",
+        "predicted_label": label,
+        "abnormality_score": round(prob_abnormal * 100.0, 2),
+    }
+
+
 def _call_gemini_json(prompt: str, content_type: str, content: bytes, lang_is_ml: bool, temperature: float = 0.2) -> dict:
     """Call Gemini with timeout + sanitizer if Malayalam output accidentally contains Hindi/Devanagari."""
     model = genai.GenerativeModel(
@@ -557,6 +603,7 @@ async def vision_analyze(
     ml_result = None
     mura_res = None
     spine_res = None
+    chest_res = None
     ml_context = ""
 
     if cat_l == "skin":
@@ -578,7 +625,7 @@ async def vision_analyze(
                 ml_context += (
                     f"\nAuxiliary MURA DenseNet121 upper-limb X-Ray signal: "
                     f"{mura_res['predicted_label']} (model score {mura_res['abnormality_score']}% — "
-                    f"use ONLY if the detected body region is upper-limb; ignore for spine, skull, knee, chest, MRI, or CT).\n"
+                    f"use ONLY if the detected body region is upper-limb; ignore for chest, spine, skull, knee, MRI, or CT).\n"
                 )
         except Exception as e:
             print(f"MURA ML signal skipped: {e}")
@@ -589,10 +636,21 @@ async def vision_analyze(
                 ml_context += (
                     f"\nAuxiliary VinDr-SpineXR DenseNet121 spine X-Ray signal: "
                     f"{spine_res['predicted_label']} (model score {spine_res['abnormality_score']}% — "
-                    f"use ONLY if the detected body region is spine/back/neck; ignore for upper-limb, skull, knee, chest, MRI, or CT).\n"
+                    f"use ONLY if the detected body region is spine/back/neck; ignore for chest, upper-limb, skull, knee, MRI, or CT).\n"
                 )
         except Exception as e:
             print(f"Spine ML signal skipped: {e}")
+
+        try:
+            chest_res = predict_chest_xray(content)
+            if chest_res:
+                ml_context += (
+                    f"\nAuxiliary NIH Chest X-Ray 14 DenseNet121 chest X-Ray signal: "
+                    f"{chest_res['predicted_label']} (model score {chest_res['abnormality_score']}% — "
+                    f"use ONLY if the detected body region is chest/lungs/thorax; ignore for upper-limb, spine, skull, knee, MRI, or CT).\n"
+                )
+        except Exception as e:
+            print(f"Chest ML signal skipped: {e}")
 
     default_disclaimer = (
         "ഇത് പ്രാഥമിക AI പരിശോധന മാത്രമാണ്, വൈദ്യനിർണ്ണയമല്ല (not a medical diagnosis). ഡോക്ടറുടെ പരിശോധന നിർബന്ധമാണ്."
@@ -660,7 +718,10 @@ Return ONLY valid JSON (no markdown):
         # Enforce region compatibility gate for X-ray models
         body_region_str = str(result.get("body_region", ""))
         if cat_l in {"x-ray", "xray", "auto"}:
-            if spine_res is not None and _is_spine_supported_region(body_region_str):
+            if chest_res is not None and _is_chest_supported_region(body_region_str):
+                ml_result = chest_res
+                result["modelSupportStatus"] = "Supported (NIH Chest X-Ray 14 DenseNet121 chest model)"
+            elif spine_res is not None and _is_spine_supported_region(body_region_str):
                 ml_result = spine_res
                 result["modelSupportStatus"] = "Supported (VinDr-SpineXR DenseNet121 spine model)"
             elif mura_res is not None and _is_mura_supported_region(body_region_str):
@@ -668,7 +729,7 @@ Return ONLY valid JSON (no markdown):
                 result["modelSupportStatus"] = "Supported (MURA DenseNet121 upper-limb model)"
             else:
                 ml_result = None
-                result["modelSupportStatus"] = "Unsupported by trained model (Supports upper-limb & spine X-rays only)"
+                result["modelSupportStatus"] = "Unsupported by trained model (Supports chest, upper-limb & spine X-rays only)"
         elif ml_result is not None:
             result["modelSupportStatus"] = "Supported"
         else:

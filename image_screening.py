@@ -24,6 +24,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 MODEL_PATH = os.getenv("SKIN_MODEL_PATH", os.path.join("models", "aleena_skin_efficientnetb0.keras"))
 MURA_MODEL_PATH = os.getenv("MURA_MODEL_PATH", os.path.join("models", "aleena_mura_densenet121.keras"))
+SPINE_MODEL_PATH = os.getenv("SPINE_MODEL_PATH", os.path.join("models", "aleena_spine_densenet121.keras"))
 HF_REPO_ID = os.getenv("HF_REPO_ID", "")
 HF_TOKEN = os.getenv("HF_TOKEN", None)
 
@@ -62,6 +63,13 @@ MURA_SUPPORTED_REGIONS = [
     "കൈത്തണ്ട", "കൈമുട്ട്", "തോൾ", "കൈ", "വിരൽ",
 ]
 
+# VinDr-SpineXR DenseNet121 is trained on spine X-rays only
+SPINE_SUPPORTED_REGIONS = [
+    "spine", "spinal", "lumbar", "cervical", "thoracic", "sacral", "sacrum",
+    "vertebra", "vertebral", "back", "neck", "l-spine", "c-spine", "t-spine",
+    "നട്ടെല്ല്", "കഴുത്തിലെ", "മുതുക്", "നട്ടെല്ലി", "വെർട്ടിബ്ര",
+]
+
 # HAM10000 7 classes (alphabetical order)
 SKIN_CLASS_NAMES = ["akiec", "bcc", "bkl", "df", "mel", "nv", "vasc"]
 SKIN_CLASS_LABELS = {
@@ -90,11 +98,17 @@ EMERGENCY_KEYWORDS = [
 
 _skin_model = None
 _mura_model = None
+_spine_model = None
 
 
 def _is_mura_supported_region(body_region: str) -> bool:
     r = (body_region or "").lower()
     return any(k in r for k in MURA_SUPPORTED_REGIONS)
+
+
+def _is_spine_supported_region(body_region: str) -> bool:
+    r = (body_region or "").lower()
+    return any(k in r for k in SPINE_SUPPORTED_REGIONS)
 
 
 def _map_department_id(dept_name: str) -> str:
@@ -238,6 +252,22 @@ def get_mura_model():
         print(f"MURA model load failed (memory/runtime): {e}")
         _mura_model = None
     return _mura_model
+
+
+def get_spine_model():
+    global _spine_model
+    if _spine_model is not None:
+        return _spine_model
+    if tf is None:
+        return None
+    try:
+        path = _download_from_hf("aleena_spine_densenet121.keras", SPINE_MODEL_PATH)
+        if path and os.path.exists(path):
+            _spine_model = tf.keras.models.load_model(path, compile=False)
+    except Exception as e:
+        print(f"Spine model load failed (memory/runtime): {e}")
+        _spine_model = None
+    return _spine_model
 
 
 def check_image_quality(image_bytes: bytes, category: str = "Skin"):
@@ -388,6 +418,22 @@ def predict_mura_xray(image_bytes: bytes):
     }
 
 
+def predict_spine_xray(image_bytes: bytes):
+    model = get_spine_model()
+    if model is None:
+        return None
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
+    arr = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
+    # Note: aleena_spine_densenet121.keras has layers.Rescaling(1.0 / 255.0) built in
+    prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
+    label = "Spine Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Spine Abnormality Detected"
+    return {
+        "model_used": "DenseNet121 (VinDr-SpineXR)",
+        "predicted_label": label,
+        "abnormality_score": round(prob_abnormal * 100.0, 2),
+    }
+
+
 def _call_gemini_json(prompt: str, content_type: str, content: bytes, lang_is_ml: bool, temperature: float = 0.2) -> dict:
     """Call Gemini with timeout + sanitizer if Malayalam output accidentally contains Hindi/Devanagari."""
     model = genai.GenerativeModel(
@@ -465,7 +511,7 @@ Language: {lang_name}
 
 Inspect the image and:
 1. Check if it is a valid single medical photo or medical scan (Skin photo, Dental photo, Eye photo, X-Ray, MRI, or CT scan). Reject memes, cars, unrelated objects, or multi-image collages.
-2. Identify the likely modality (e.g., Skin Photo, X-Ray, MRI, CT Scan, Dental Photo, Eye Photo) and body region (e.g., Wrist, Chest, Skull, Knee, Forearm).
+2. Identify the likely modality (e.g., Skin Photo, X-Ray, MRI, CT Scan, Dental Photo, Eye Photo) and body region (e.g., Wrist, Chest, Skull, Knee, Forearm, Spine).
 3. Generate 3 to 5 concise, clinically relevant follow-up symptom questions tailored to what you see (for head/skull X-Ray, always include loss of consciousness / dizziness / vomiting / severe headache).
 
 Return ONLY valid JSON (no markdown):
@@ -509,6 +555,8 @@ async def vision_analyze(
 
     cat_l = category.lower()
     ml_result = None
+    mura_res = None
+    spine_res = None
     ml_context = ""
 
     if cat_l == "skin":
@@ -527,14 +575,24 @@ async def vision_analyze(
         try:
             mura_res = predict_mura_xray(content)
             if mura_res:
-                ml_result = mura_res
-                ml_context = (
+                ml_context += (
                     f"\nAuxiliary MURA DenseNet121 upper-limb X-Ray signal: "
                     f"{mura_res['predicted_label']} (model score {mura_res['abnormality_score']}% — "
-                    f"use ONLY if the detected body region is upper-limb; ignore for skull, knee, chest, MRI, or CT).\n"
+                    f"use ONLY if the detected body region is upper-limb; ignore for spine, skull, knee, chest, MRI, or CT).\n"
                 )
         except Exception as e:
             print(f"MURA ML signal skipped: {e}")
+
+        try:
+            spine_res = predict_spine_xray(content)
+            if spine_res:
+                ml_context += (
+                    f"\nAuxiliary VinDr-SpineXR DenseNet121 spine X-Ray signal: "
+                    f"{spine_res['predicted_label']} (model score {spine_res['abnormality_score']}% — "
+                    f"use ONLY if the detected body region is spine/back/neck; ignore for upper-limb, skull, knee, chest, MRI, or CT).\n"
+                )
+        except Exception as e:
+            print(f"Spine ML signal skipped: {e}")
 
     default_disclaimer = (
         "ഇത് പ്രാഥമിക AI പരിശോധന മാത്രമാണ്, വൈദ്യനിർണ്ണയമല്ല (not a medical diagnosis). ഡോക്ടറുടെ പരിശോധന നിർബന്ധമാണ്."
@@ -599,14 +657,18 @@ Return ONLY valid JSON (no markdown):
         result = _call_gemini_json(prompt, content_type, content, lang_is_ml, temperature=0.2)
         result = _apply_emergency_override(result, symptoms_json, lang_is_ml)
 
-        # Enforce MURA upper-limb compatibility gate
+        # Enforce region compatibility gate for X-ray models
         body_region_str = str(result.get("body_region", ""))
-        if cat_l in {"x-ray", "xray", "auto"} and ml_result is not None and "MURA" in str(ml_result.get("model_used", "")):
-            if not _is_mura_supported_region(body_region_str):
-                ml_result = None
-                result["modelSupportStatus"] = "Unsupported by trained model (MURA supports upper-limb X-rays only)"
-            else:
+        if cat_l in {"x-ray", "xray", "auto"}:
+            if spine_res is not None and _is_spine_supported_region(body_region_str):
+                ml_result = spine_res
+                result["modelSupportStatus"] = "Supported (VinDr-SpineXR DenseNet121 spine model)"
+            elif mura_res is not None and _is_mura_supported_region(body_region_str):
+                ml_result = mura_res
                 result["modelSupportStatus"] = "Supported (MURA DenseNet121 upper-limb model)"
+            else:
+                ml_result = None
+                result["modelSupportStatus"] = "Unsupported by trained model (Supports upper-limb & spine X-rays only)"
         elif ml_result is not None:
             result["modelSupportStatus"] = "Supported"
         else:

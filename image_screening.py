@@ -1,4 +1,5 @@
 import base64
+import gc
 import io
 import json
 import os
@@ -32,7 +33,6 @@ HF_TOKEN = os.getenv("HF_TOKEN", None)
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
 
-# Master 22 Department Registry (matches Firebase /departments)
 MASTER_DEPARTMENTS = {
     "general_medicine": "General Medicine",
     "orthopedics": "Orthopedics",
@@ -58,27 +58,23 @@ MASTER_DEPARTMENTS = {
     "oral_maxillofacial_surgery": "Oral & Maxillofacial Surgery",
 }
 
-# MURA DenseNet121 is trained on upper-limb musculoskeletal X-rays only
 MURA_SUPPORTED_REGIONS = [
     "wrist", "forearm", "elbow", "shoulder", "hand", "finger", "humerus",
     "കൈത്തണ്ട", "കൈമുട്ട്", "തോൾ", "കൈ", "വിരൽ",
 ]
 
-# VinDr-SpineXR DenseNet121 is trained on spine X-rays only
 SPINE_SUPPORTED_REGIONS = [
     "spine", "spinal", "lumbar", "cervical", "thoracic", "sacral", "sacrum",
     "vertebra", "vertebral", "back", "neck", "l-spine", "c-spine", "t-spine",
     "നട്ടെല്ല്", "കഴുത്തിലെ", "മുതുക്", "നട്ടെല്ലി", "വെർട്ടിബ്ര",
 ]
 
-# NIH Chest X-Ray 14 DenseNet121 is trained on chest/lung X-rays only
 CHEST_SUPPORTED_REGIONS = [
     "chest", "lung", "lungs", "pulmonary", "thorax", "thoracic cavity", "cxr",
     "rib", "ribs", "heart", "cardiomegaly", "pneumonia", "pleural",
     "നെഞ്ച്", "നെഞ്ചിൻ", "ശ്വാസകോശം", "ശ്വാസകോശ", "വാരിയെല്ല്",
 ]
 
-# HAM10000 7 classes (alphabetical order)
 SKIN_CLASS_NAMES = ["akiec", "bcc", "bkl", "df", "mel", "nv", "vasc"]
 SKIN_CLASS_LABELS = {
     "akiec": "Actinic Keratoses / Intraepithelial Carcinoma",
@@ -91,10 +87,8 @@ SKIN_CLASS_LABELS = {
 }
 HIGH_PRIORITY_CLASSES = {"mel", "bcc", "akiec"}
 
-# Regex to detect accidental Hindi/Devanagari characters in Malayalam output
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]+")
 
-# Emergency red-flag keywords (English + Malayalam)
 EMERGENCY_KEYWORDS = [
     "skull fracture", "head injury", "loss of consciousness", "unconscious",
     "fainted", "blackout", "severe headache", "vomiting", "confusion",
@@ -104,10 +98,15 @@ EMERGENCY_KEYWORDS = [
     "ഛർദ്ദി", "അപസ്മാരം", "നെഞ്ചുവേദന", "ശ്വാസംമുട്ടൽ", "രക്തസ്രാവം",
 ]
 
-_skin_model = None
-_mura_model = None
-_spine_model = None
-_chest_model = None
+
+def _release_tf_memory():
+    """Free RAM aggressively after each inference on 512MB Render free tier."""
+    if tf is not None:
+        try:
+            tf.keras.backend.clear_session()
+        except Exception:
+            pass
+    gc.collect()
 
 
 def _is_mura_supported_region(body_region: str) -> bool:
@@ -136,7 +135,6 @@ def _map_department_id(dept_name: str) -> str:
 
 
 def _has_devanagari(obj) -> bool:
-    """Recursively check if any generated text contains Hindi/Devanagari script."""
     if isinstance(obj, str):
         return bool(DEVANAGARI_RE.search(obj))
     if isinstance(obj, list):
@@ -147,7 +145,6 @@ def _has_devanagari(obj) -> bool:
 
 
 def _strip_devanagari(obj):
-    """Fallback sanitizer to remove any leftover Devanagari characters."""
     if isinstance(obj, str):
         return re.sub(r"\s{2,}", " ", DEVANAGARI_RE.sub("", obj)).strip()
     if isinstance(obj, list):
@@ -162,18 +159,16 @@ def _strict_language_rule(lang_is_ml: bool) -> str:
         return (
             "STRICT LANGUAGE RULE:\n"
             "- Write ALL human-readable fields strictly in natural Malayalam script (മലയാളം).\n"
-            "- NEVER use Hindi / Devanagari script (e.g., never write 'हाल ही में', 'है', etc.).\n"
-            "- Do NOT mix full English sentences. You may put essential medical terms in English inside brackets only if needed, e.g., 'തലയോട്ടി ഒടിവ് (Skull Fracture)'.\n"
-            "- MEDICAL GLOSSARY (use exact Malayalam terms):\n"
-            "  * Cervical Spine = കഴുത്തിലെ നട്ടെല്ല് (Cervical Spine) — NEVER translate as ഗർഭാശയ ഗ്രന്ഥികൾ.\n"
-            "  * Skull Fracture = തലയോട്ടി ഒടിവ് (Skull Fracture).\n"
-            "  * Loss of consciousness = ബോധക്ഷയം (Loss of consciousness).\n"
+            "- NEVER use Hindi / Devanagari script.\n"
+            "- Do NOT mix full English sentences. Put essential medical terms in English inside brackets only if needed.\n"
+            "- Cervical Spine = കഴുത്തിലെ നട്ടെല്ല് (Cervical Spine).\n"
+            "- Skull Fracture = തലയോട്ടി ഒടിവ് (Skull Fracture).\n"
+            "- Loss of consciousness = ബോധക്ഷയം (Loss of consciousness).\n"
         )
     return "STRICT LANGUAGE RULE:\n- Write ALL human-readable fields strictly in clear, simple English.\n"
 
 
 def _apply_emergency_override(result: dict, symptoms_json: str, lang_is_ml: bool) -> dict:
-    """Deterministic clinical safety override: never let head injury/red flags route to routine Neurology."""
     combined_text = " ".join([
         str(symptoms_json or ""),
         str(result.get("summary", "")),
@@ -189,32 +184,20 @@ def _apply_emergency_override(result: dict, symptoms_json: str, lang_is_ml: bool
     if (is_head_region and has_red_flag) or (has_red_flag and ai_urgent):
         result["urgency"] = "emergency"
         result["recommended_department"] = "Emergency Medicine"
-        if lang_is_ml:
-            warning = (
-                "തലയ്ക്ക് പരിക്കേറ്റതിനൊപ്പം അല്ലെങ്കിൽ ഗുരുതരമായ അപകടസൂചനകൾ റിപ്പോർട്ട് ചെയ്തിട്ടുണ്ട്. "
-                "ഇത് അടിയന്തര വൈദ്യസഹായം ആവശ്യമായ സാഹചര്യമാണ്. ഉടൻ അടുത്തുള്ള Emergency Department-നെ സമീപിക്കുക."
-            )
-            rf_list = result.get("red_flags", [])
-            if not isinstance(rf_list, list):
-                rf_list = []
-            if warning not in rf_list:
-                rf_list.insert(0, warning)
-            result["red_flags"] = rf_list
-            if "emergency" not in str(result.get("summary", "")).lower() and "അടിയന്തര" not in str(result.get("summary", "")):
-                result["summary"] = warning + " " + str(result.get("summary", ""))
-        else:
-            warning = (
-                "Potential emergency red flags were detected (e.g., head injury / neurological warning signs). "
-                "Please seek immediate evaluation at an Emergency Department."
-            )
-            rf_list = result.get("red_flags", [])
-            if not isinstance(rf_list, list):
-                rf_list = []
-            if warning not in rf_list:
-                rf_list.insert(0, warning)
-            result["red_flags"] = rf_list
-            if "emergency" not in str(result.get("summary", "")).lower():
-                result["summary"] = warning + " " + str(result.get("summary", ""))
+        warning = (
+            "തലയ്ക്ക് പരിക്കേറ്റതിനൊപ്പം അല്ലെങ്കിൽ ഗുരുതരമായ അപകടസൂചനകൾ റിപ്പോർട്ട് ചെയ്തിട്ടുണ്ട്. "
+            "ഇത് അടിയന്തര വൈദ്യസഹായം ആവശ്യമായ സാഹചര്യമാണ്. ഉടൻ അടുത്തുള്ള Emergency Department-നെ സമീപിക്കുക."
+            if lang_is_ml
+            else "Potential emergency red flags were detected. Please seek immediate evaluation at an Emergency Department."
+        )
+        rf_list = result.get("red_flags", [])
+        if not isinstance(rf_list, list):
+            rf_list = []
+        if warning not in rf_list:
+            rf_list.insert(0, warning)
+        result["red_flags"] = rf_list
+        if "emergency" not in str(result.get("summary", "")).lower() and "അടിയന്തര" not in str(result.get("summary", "")):
+            result["summary"] = warning + " " + str(result.get("summary", ""))
 
     return result
 
@@ -236,68 +219,16 @@ def _download_from_hf(filename: str, local_path: str) -> str:
         return ""
 
 
-def get_skin_model():
-    global _skin_model
-    if _skin_model is not None:
-        return _skin_model
+def _load_single_model(filename: str, local_path: str):
     if tf is None:
         return None
     try:
-        path = _download_from_hf("aleena_skin_efficientnetb0.keras", MODEL_PATH)
+        path = _download_from_hf(filename, local_path)
         if path and os.path.exists(path):
-            _skin_model = tf.keras.models.load_model(path, compile=False)
+            return tf.keras.models.load_model(path, compile=False)
     except Exception as e:
-        print(f"Skin model load failed (memory/runtime): {e}")
-        _skin_model = None
-    return _skin_model
-
-
-def get_mura_model():
-    global _mura_model
-    if _mura_model is not None:
-        return _mura_model
-    if tf is None:
-        return None
-    try:
-        path = _download_from_hf("aleena_mura_densenet121.keras", MURA_MODEL_PATH)
-        if path and os.path.exists(path):
-            _mura_model = tf.keras.models.load_model(path, compile=False)
-    except Exception as e:
-        print(f"MURA model load failed (memory/runtime): {e}")
-        _mura_model = None
-    return _mura_model
-
-
-def get_spine_model():
-    global _spine_model
-    if _spine_model is not None:
-        return _spine_model
-    if tf is None:
-        return None
-    try:
-        path = _download_from_hf("aleena_spine_densenet121.keras", SPINE_MODEL_PATH)
-        if path and os.path.exists(path):
-            _spine_model = tf.keras.models.load_model(path, compile=False)
-    except Exception as e:
-        print(f"Spine model load failed (memory/runtime): {e}")
-        _spine_model = None
-    return _spine_model
-
-
-def get_chest_model():
-    global _chest_model
-    if _chest_model is not None:
-        return _chest_model
-    if tf is None:
-        return None
-    try:
-        path = _download_from_hf("aleena_chest_densenet121.keras", CHEST_MODEL_PATH)
-        if path and os.path.exists(path):
-            _chest_model = tf.keras.models.load_model(path, compile=False)
-    except Exception as e:
-        print(f"Chest model load failed (memory/runtime): {e}")
-        _chest_model = None
-    return _chest_model
+        print(f"Model load failed for {filename}: {e}")
+    return None
 
 
 def check_image_quality(image_bytes: bytes, category: str = "Skin"):
@@ -401,87 +332,101 @@ def generate_gradcam_base64(image_bytes: bytes, model, class_index: int) -> str:
 
 
 def predict_skin_lesion(image_bytes: bytes):
-    model = get_skin_model()
+    model = _load_single_model("aleena_skin_efficientnetb0.keras", MODEL_PATH)
     if model is None:
         return None
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
-    img_array = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
+        img_array = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
 
-    preds = model.predict(img_array, verbose=0)[0]
-    pred_idx = int(np.argmax(preds))
-    pred_code = SKIN_CLASS_NAMES[pred_idx]
-    confidence = float(preds[pred_idx]) * 100.0
+        preds = model.predict(img_array, verbose=0)[0]
+        pred_idx = int(np.argmax(preds))
+        pred_code = SKIN_CLASS_NAMES[pred_idx]
+        confidence = float(preds[pred_idx]) * 100.0
 
-    all_probs = {
-        SKIN_CLASS_NAMES[i]: round(float(preds[i]) * 100.0, 2)
-        for i in range(len(SKIN_CLASS_NAMES))
-    }
-    top_3 = sorted(all_probs.items(), key=lambda x: x[1], reverse=True)[:3]
+        all_probs = {
+            SKIN_CLASS_NAMES[i]: round(float(preds[i]) * 100.0, 2)
+            for i in range(len(SKIN_CLASS_NAMES))
+        }
+        top_3 = sorted(all_probs.items(), key=lambda x: x[1], reverse=True)[:3]
+        gradcam = generate_gradcam_base64(image_bytes, model, pred_idx)
 
-    return {
-        "model_used": "EfficientNetB0 (HAM10000)",
-        "predicted_class": pred_code,
-        "predicted_label": SKIN_CLASS_LABELS[pred_code],
-        "confidence": round(confidence, 2),
-        "risk_flag": "High Priority Review" if pred_code in HIGH_PRIORITY_CLASSES else "Routine Review",
-        "top_predictions": [
-            {"code": code, "label": SKIN_CLASS_LABELS[code], "probability": prob}
-            for code, prob in top_3
-        ],
-        "all_probabilities": all_probs,
-        "gradcam_base64": generate_gradcam_base64(image_bytes, model, pred_idx),
-    }
+        return {
+            "model_used": "EfficientNetB0 (HAM10000)",
+            "predicted_class": pred_code,
+            "predicted_label": SKIN_CLASS_LABELS[pred_code],
+            "confidence": round(confidence, 2),
+            "risk_flag": "High Priority Review" if pred_code in HIGH_PRIORITY_CLASSES else "Routine Review",
+            "top_predictions": [
+                {"code": code, "label": SKIN_CLASS_LABELS[code], "probability": prob}
+                for code, prob in top_3
+            ],
+            "all_probabilities": all_probs,
+            "gradcam_base64": gradcam,
+        }
+    finally:
+        del model
+        _release_tf_memory()
 
 
 def predict_mura_xray(image_bytes: bytes):
-    model = get_mura_model()
+    model = _load_single_model("aleena_mura_densenet121.keras", MURA_MODEL_PATH)
     if model is None:
         return None
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
-    arr = np.expand_dims(np.array(img, dtype=np.float32) / 255.0, axis=0)
-    prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
-    label = "Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Abnormality Detected"
-    return {
-        "model_used": "DenseNet121 (MURA Musculoskeletal)",
-        "predicted_label": label,
-        "abnormality_score": round(prob_abnormal * 100.0, 2),
-    }
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
+        arr = np.expand_dims(np.array(img, dtype=np.float32) / 255.0, axis=0)
+        prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
+        label = "Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Abnormality Detected"
+        return {
+            "model_used": "DenseNet121 (MURA Musculoskeletal)",
+            "predicted_label": label,
+            "abnormality_score": round(prob_abnormal * 100.0, 2),
+        }
+    finally:
+        del model
+        _release_tf_memory()
 
 
 def predict_spine_xray(image_bytes: bytes):
-    model = get_spine_model()
+    model = _load_single_model("aleena_spine_densenet121.keras", SPINE_MODEL_PATH)
     if model is None:
         return None
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
-    arr = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
-    # Note: aleena_spine_densenet121.keras has layers.Rescaling(1.0 / 255.0) built in
-    prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
-    label = "Spine Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Spine Abnormality Detected"
-    return {
-        "model_used": "DenseNet121 (VinDr-SpineXR)",
-        "predicted_label": label,
-        "abnormality_score": round(prob_abnormal * 100.0, 2),
-    }
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
+        arr = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
+        prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
+        label = "Spine Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Spine Abnormality Detected"
+        return {
+            "model_used": "DenseNet121 (VinDr-SpineXR)",
+            "predicted_label": label,
+            "abnormality_score": round(prob_abnormal * 100.0, 2),
+        }
+    finally:
+        del model
+        _release_tf_memory()
 
 
 def predict_chest_xray(image_bytes: bytes):
-    model = get_chest_model()
+    model = _load_single_model("aleena_chest_densenet121.keras", CHEST_MODEL_PATH)
     if model is None:
         return None
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
-    arr = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
-    # Note: aleena_chest_densenet121.keras has layers.Rescaling(1.0 / 255.0) built in
-    prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
-    label = "Chest Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Chest Abnormality Detected"
-    return {
-        "model_used": "DenseNet121 (NIH Chest X-Ray 14)",
-        "predicted_label": label,
-        "abnormality_score": round(prob_abnormal * 100.0, 2),
-    }
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
+        arr = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
+        prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
+        label = "Chest Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Chest Abnormality Detected"
+        return {
+            "model_used": "DenseNet121 (NIH Chest X-Ray 14)",
+            "predicted_label": label,
+            "abnormality_score": round(prob_abnormal * 100.0, 2),
+        }
+    finally:
+        del model
+        _release_tf_memory()
 
 
 def _call_gemini_json(prompt: str, content_type: str, content: bytes, lang_is_ml: bool, temperature: float = 0.2) -> dict:
-    """Call Gemini with timeout + sanitizer if Malayalam output accidentally contains Hindi/Devanagari."""
     model = genai.GenerativeModel(
         model_name=GEMINI_MODEL,
         generation_config={"response_mime_type": "application/json", "temperature": temperature},
@@ -491,11 +436,8 @@ def _call_gemini_json(prompt: str, content_type: str, content: bytes, lang_is_ml
         request_options={"timeout": 45},
     )
     data = json.loads(resp.text.strip())
-
     if lang_is_ml and _has_devanagari(data):
-        print("Detected Devanagari in Malayalam output — stripping cleanly.")
         data = _strip_devanagari(data)
-
     return data
 
 
@@ -556,9 +498,9 @@ Language: {lang_name}
 {_strict_language_rule(lang_is_ml)}
 
 Inspect the image and:
-1. Check if it is a valid single medical photo or medical scan (Skin photo, Dental photo, Eye photo, X-Ray, MRI, or CT scan). Reject memes, cars, unrelated objects, or multi-image collages.
-2. Identify the likely modality (e.g., Skin Photo, X-Ray, MRI, CT Scan, Dental Photo, Eye Photo) and body region (e.g., Wrist, Chest, Skull, Knee, Forearm, Spine).
-3. Generate 3 to 5 concise, clinically relevant follow-up symptom questions tailored to what you see (for head/skull X-Ray, always include loss of consciousness / dizziness / vomiting / severe headache).
+1. Check if it is a valid single medical photo or medical scan (Skin photo, Dental photo, Eye photo, X-Ray, MRI, or CT scan).
+2. Identify the likely modality and body region.
+3. Generate 3 to 5 concise, clinically relevant follow-up symptom questions.
 
 Return ONLY valid JSON (no markdown):
 {{
@@ -598,59 +540,7 @@ async def vision_analyze(
     content_type = (file.content_type or "image/jpeg").lower()
     lang_is_ml = language.lower().startswith("ml")
     lang_name = "Malayalam" if lang_is_ml else "English"
-
     cat_l = category.lower()
-    ml_result = None
-    mura_res = None
-    spine_res = None
-    chest_res = None
-    ml_context = ""
-
-    if cat_l == "skin":
-        try:
-            ml_result = predict_skin_lesion(content)
-            if ml_result and ml_result.get("confidence", 0) >= 55.0:
-                ml_context = (
-                    f"\nAuxiliary HAM10000 EfficientNetB0 pattern: {ml_result['predicted_label']} "
-                    f"({ml_result['predicted_class']}), model score {ml_result['confidence']}% "
-                    f"(preliminary signal only, not a confirmed probability).\n"
-                )
-        except Exception as e:
-            print(f"Skin ML signal skipped: {e}")
-
-    elif cat_l in {"x-ray", "xray", "auto"}:
-        try:
-            mura_res = predict_mura_xray(content)
-            if mura_res:
-                ml_context += (
-                    f"\nAuxiliary MURA DenseNet121 upper-limb X-Ray signal: "
-                    f"{mura_res['predicted_label']} (model score {mura_res['abnormality_score']}% — "
-                    f"use ONLY if the detected body region is upper-limb; ignore for chest, spine, skull, knee, MRI, or CT).\n"
-                )
-        except Exception as e:
-            print(f"MURA ML signal skipped: {e}")
-
-        try:
-            spine_res = predict_spine_xray(content)
-            if spine_res:
-                ml_context += (
-                    f"\nAuxiliary VinDr-SpineXR DenseNet121 spine X-Ray signal: "
-                    f"{spine_res['predicted_label']} (model score {spine_res['abnormality_score']}% — "
-                    f"use ONLY if the detected body region is spine/back/neck; ignore for chest, upper-limb, skull, knee, MRI, or CT).\n"
-                )
-        except Exception as e:
-            print(f"Spine ML signal skipped: {e}")
-
-        try:
-            chest_res = predict_chest_xray(content)
-            if chest_res:
-                ml_context += (
-                    f"\nAuxiliary NIH Chest X-Ray 14 DenseNet121 chest X-Ray signal: "
-                    f"{chest_res['predicted_label']} (model score {chest_res['abnormality_score']}% — "
-                    f"use ONLY if the detected body region is chest/lungs/thorax; ignore for upper-limb, spine, skull, knee, MRI, or CT).\n"
-                )
-        except Exception as e:
-            print(f"Chest ML signal skipped: {e}")
 
     default_disclaimer = (
         "ഇത് പ്രാഥമിക AI പരിശോധന മാത്രമാണ്, വൈദ്യനിർണ്ണയമല്ല (not a medical diagnosis). ഡോക്ടറുടെ പരിശോധന നിർബന്ധമാണ്."
@@ -666,7 +556,6 @@ Respond in: {lang_name}
 Patient Age: {age or "Not provided"}
 Reported Medical History: {history or "Not provided"}
 Reported Symptoms / Answers: {symptoms_json}
-{ml_context}
 
 SMART DEPARTMENT ROUTING RULES:
 - ANY head/skull injury with severe headache, dizziness, vomiting, or loss of consciousness -> "Emergency Medicine"
@@ -678,14 +567,6 @@ SMART DEPARTMENT ROUTING RULES:
 - Skin lesion/rash -> "Dermatology"
 - Teeth/gums -> "Dentistry"
 - Eye -> "Ophthalmology"
-
-STRICT SAFETY RULES:
-1. Identify the exact "modality" and "body_region" in {lang_name}.
-2. List visible "anatomical_structures" in {lang_name}.
-3. Provide a structured "clinical_assessment" list in {lang_name} with status in {lang_name} (e.g., "സ്ഥിരീകരിച്ചിട്ടില്ല" / "പരിശോധന ആവശ്യമാണ്" for Malayalam).
-4. Combine visible findings with reported symptoms to suggest 2-3 POSSIBLE conditions with supporting evidence in {lang_name}.
-5. Highlight any red flags requiring urgent medical care in {lang_name}.
-6. Keep "summary" clear (2-4 sentences) for Text-to-Speech in {lang_name}.
 
 Return ONLY valid JSON (no markdown):
 {{
@@ -712,30 +593,32 @@ Return ONLY valid JSON (no markdown):
 }}
 """
     try:
+        # 1. Run Gemini FIRST to detect body_region (uses zero local TensorFlow RAM)
         result = _call_gemini_json(prompt, content_type, content, lang_is_ml, temperature=0.2)
         result = _apply_emergency_override(result, symptoms_json, lang_is_ml)
 
-        # Enforce region compatibility gate for X-ray models
+        # 2. Lazy-load ONLY the single matching model & immediately free RAM
         body_region_str = str(result.get("body_region", ""))
-        if cat_l in {"x-ray", "xray", "auto"}:
-            if chest_res is not None and _is_chest_supported_region(body_region_str):
-                ml_result = chest_res
+        ml_result = None
+
+        if cat_l == "skin":
+            ml_result = predict_skin_lesion(content)
+            result["modelSupportStatus"] = "Supported (HAM10000 EfficientNetB0 skin model)" if ml_result else "Unsupported by trained model"
+        elif cat_l in {"x-ray", "xray", "auto"}:
+            if _is_chest_supported_region(body_region_str):
+                ml_result = predict_chest_xray(content)
                 result["modelSupportStatus"] = "Supported (NIH Chest X-Ray 14 DenseNet121 chest model)"
-            elif spine_res is not None and _is_spine_supported_region(body_region_str):
-                ml_result = spine_res
+            elif _is_spine_supported_region(body_region_str):
+                ml_result = predict_spine_xray(content)
                 result["modelSupportStatus"] = "Supported (VinDr-SpineXR DenseNet121 spine model)"
-            elif mura_res is not None and _is_mura_supported_region(body_region_str):
-                ml_result = mura_res
+            elif _is_mura_supported_region(body_region_str):
+                ml_result = predict_mura_xray(content)
                 result["modelSupportStatus"] = "Supported (MURA DenseNet121 upper-limb model)"
             else:
-                ml_result = None
                 result["modelSupportStatus"] = "Unsupported by trained model (Supports chest, upper-limb & spine X-rays only)"
-        elif ml_result is not None:
-            result["modelSupportStatus"] = "Supported"
         else:
             result["modelSupportStatus"] = "Unsupported by trained model"
 
-        # Attach standardized routing fields
         dept_id = _map_department_id(result.get("recommended_department", "General Medicine"))
         is_emergency = str(result.get("urgency", "")).lower() == "emergency"
         if is_emergency:

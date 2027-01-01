@@ -377,11 +377,17 @@ def predict_mura_xray(image_bytes: bytes):
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
         arr = np.expand_dims(np.array(img, dtype=np.float32) / 255.0, axis=0)
         prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
-        label = "Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Abnormality Detected"
+        if prob_abnormal >= 0.55:
+            status = "Abnormality Suspected"
+        elif prob_abnormal >= 0.25:
+            status = "Inconclusive — Specialist Review Required"
+        else:
+            status = "Low Model Signal — Not Confirmed Normal"
         return {
             "model_used": "DenseNet121 (MURA Musculoskeletal)",
-            "predicted_label": label,
+            "predicted_label": status,
             "abnormality_score": round(prob_abnormal * 100.0, 2),
+            "diagnosis_status": "Not confirmed",
         }
     finally:
         del model
@@ -396,11 +402,17 @@ def predict_spine_xray(image_bytes: bytes):
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
         arr = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
         prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
-        label = "Spine Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Spine Abnormality Detected"
+        if prob_abnormal >= 0.55:
+            status = "Spine Abnormality Suspected"
+        elif prob_abnormal >= 0.25:
+            status = "Inconclusive — Specialist Review Required"
+        else:
+            status = "Low Model Signal — Not Confirmed Normal"
         return {
             "model_used": "DenseNet121 (VinDr-SpineXR)",
-            "predicted_label": label,
+            "predicted_label": status,
             "abnormality_score": round(prob_abnormal * 100.0, 2),
+            "diagnosis_status": "Not confirmed",
         }
     finally:
         del model
@@ -414,12 +426,22 @@ def predict_chest_xray(image_bytes: bytes):
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
         arr = np.expand_dims(np.array(img, dtype=np.float32), axis=0)
+        # Note: layers.Rescaling(1.0 / 255.0) is built into the saved .keras model
         prob_abnormal = float(model.predict(arr, verbose=0)[0][0])
-        label = "Chest Abnormality Suspected" if prob_abnormal >= 0.5 else "No Obvious Chest Abnormality Detected"
+
+        # Safe clinical triage thresholds (avoid declaring "Normal" from a binary model)
+        if prob_abnormal >= 0.55:
+            status = "Abnormality Suspected"
+        elif prob_abnormal >= 0.20:
+            status = "Inconclusive — Specialist Review Required"
+        else:
+            status = "Low Model Signal — Not Confirmed Normal (Clinical Review Required)"
+
         return {
-            "model_used": "DenseNet121 (NIH Chest X-Ray 14)",
-            "predicted_label": label,
+            "model_used": "DenseNet121 (NIH Chest X-Ray 14 Binary)",
+            "predicted_label": status,
             "abnormality_score": round(prob_abnormal * 100.0, 2),
+            "diagnosis_status": "Not confirmed",
         }
     finally:
         del model
@@ -557,6 +579,11 @@ Patient Age: {age or "Not provided"}
 Reported Medical History: {history or "Not provided"}
 Reported Symptoms / Answers: {symptoms_json}
 
+CLINICAL SAFETY RULES:
+- NEVER declare a chest X-ray or any scan as definitively "normal" or "clear" (e.g., never write "ശ്വാസകോശ മേഖല വ്യക്തമാണ്").
+- If findings are uncertain or subtle, mark clinical status as Inconclusive / Needs Specialist Review.
+- Recommend specialist radiology / pulmonology review.
+
 SMART DEPARTMENT ROUTING RULES:
 - ANY head/skull injury with severe headache, dizziness, vomiting, or loss of consciousness -> "Emergency Medicine"
 - Bone/joint/shoulder/wrist/knee/spine/fracture X-Ray or MRI -> "Orthopedics"
@@ -607,7 +634,7 @@ Return ONLY valid JSON (no markdown):
         elif cat_l in {"x-ray", "xray", "auto"}:
             if _is_chest_supported_region(body_region_str):
                 ml_result = predict_chest_xray(content)
-                result["modelSupportStatus"] = "Supported (NIH Chest X-Ray 14 DenseNet121 chest model)"
+                result["modelSupportStatus"] = "Supported (NIH Chest X-Ray 14 DenseNet121 binary chest model)"
             elif _is_spine_supported_region(body_region_str):
                 ml_result = predict_spine_xray(content)
                 result["modelSupportStatus"] = "Supported (VinDr-SpineXR DenseNet121 spine model)"
